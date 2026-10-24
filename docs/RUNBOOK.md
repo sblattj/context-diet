@@ -133,11 +133,12 @@ What each tool group costs, measured on one setup (one subagent per variant from
 | Variant | Start tokens | Tools the agent reports |
 |---|---|---|
 | Bash, Read, Edit, Write | 14,920 (x2) | those four |
-| + Grep, Glob | 14,920 (x2) | the same four |
+| + Grep, Glob, parent session without them | 14,920 (x2) | the same four |
+| + Grep, Glob, parent session with them | +1,553 over the four-tool agent from that parent | + Grep, Glob |
 | + WebFetch (control) | 15,358 | + WebFetch |
 | + WebSearch, WebFetch | 15,796 | + WebSearch, WebFetch |
 
-- **Grep and Glob can be no-ops.** Builds that ship bundled search replace the Grep and Glob tools with `grep`/`find` shell functions that run the bundled ugrep/bfs inside Bash. On those builds the two names are silently dropped: zero tokens, zero tools. They stay in the file for builds that still have the tools. Check yours with `type grep` in a Bash call.
+- **A subagent only gets tools its parent session has.** Builds that ship bundled search leave Grep and Glob out of a default session: `grep`/`find` in Bash are shell functions that run the bundled ugrep/bfs instead (check with `type grep` in a Bash call). A lean agent spawned from such a session gets no Grep or Glob, whatever its `tools:` says, and pays nothing for them. When the parent has them (for example `claude -p --tools ... Grep Glob`), they load and cost about 1.55k; the same pair costs about 1.56k on a CLI `--tools` list. They stay in the file for setups that use them.
 - **Web tools cost about 0.9k per spawn.** That is cheap enough to keep one lean type for both file work and web research instead of two.
 
 
