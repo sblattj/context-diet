@@ -450,6 +450,25 @@ class RunReportTests(FakeClaudeCase):
         self.assertIn("A deploy", buf.getvalue())
         self.assertIn("only A hit: 2, only B hit: 0, exact McNemar p = 0.5", buf.getvalue())
 
+    def test_quick_ab_resolves_relative_settings_and_refuses_a_missing_one(self):
+        import quick_ab
+        import io
+        import contextlib
+        from unittest import mock
+        with open(self.p("p.tsv"), "w") as f:
+            f.write("deploy\tplease deploy it\n")
+        cwd, seen = os.getcwd(), []
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, cwd)
+        argv = ["--prompts", "p.tsv", "--a", "arms/a_before.json", "--reps", "1", "--model", M, "--b"]
+        with mock.patch.object(quick_ab, "fired", lambda prompt, settings, a: seen.append(settings) or []), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            quick_ab.main(argv + ["arms/b_after.json"])
+            with self.assertRaises(SystemExit):
+                quick_ab.main(argv + ["arms/nope.json"])
+        self.assertEqual([os.path.isabs(p) and os.path.isfile(p) for p in seen], [True, True])
+        self.assertIn("settings file not found", err.getvalue())
+
     def test_quick_ab_errored_runs_excluded(self):
         import quick_ab
         import io

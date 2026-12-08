@@ -14,6 +14,7 @@ denominator, reported per arm on an `errored runs:` line, and make the exit code
 Reuses run.py (stream parsing, deadline, API-key stripping) and report.py (stats).
 """
 import argparse
+import os
 import sys
 import tempfile
 
@@ -58,6 +59,10 @@ def main(argv=None):
     ap.add_argument("--keep-api-key", action="store_true")
     ap.add_argument("--claude-bin", default="claude")
     a = ap.parse_args(argv)
+    a.a, a.b = os.path.abspath(os.path.expanduser(a.a)), os.path.abspath(os.path.expanduser(a.b))  # runs start in another cwd
+    for p in (a.a, a.b):
+        if not os.path.isfile(p):
+            ap.error("settings file not found: %s" % p)
     a.cwd = a.cwd or tempfile.mkdtemp(prefix="ctxdiet-quick-")
     maj, total, ok, err = {"A": [], "B": []}, {"A": 0, "B": 0}, {"A": 0, "B": 0}, {"A": 0, "B": 0}
     for skill, prompt in read_prompts(a.prompts):
