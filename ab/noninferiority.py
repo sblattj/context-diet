@@ -249,6 +249,10 @@ def verdict(base_recs, arm_recs, rule, hidden=(), exclude=(), names=("base", "ar
         if st["n"] and st["discordant"] < MIN_DISCORDANT:
             warnings.append("%s: only %d discordant pairs; the normal approximation is rough here"
                             % (m, st["discordant"]))
+    span = [[r["ts"] for r in D.values() if isinstance(r.get("ts"), (int, float))] for D in (B, A)]
+    if all(span) and (max(span[0]) < min(span[1]) or max(span[1]) < min(span[0])):
+        warnings.append("the two arms ran in separate time windows (no overlap); drift between rounds is "
+                        "confounded with the change, so run both arms interleaved in one round")
     toks = {}
     for nm, D in zip(names, (B, A)):
         s = [r["start_tokens"] for r in D.values() if r.get("start_tokens")]

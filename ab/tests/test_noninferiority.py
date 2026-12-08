@@ -106,6 +106,18 @@ class NonInferiorityTests(unittest.TestCase):
         self.assertEqual(v["metrics"]["recall_visible"]["n"], 100)
         self.assertTrue(any(r.startswith("recall_visible") for r in v["reasons"]))
 
+    def test_warns_when_arms_ran_in_separate_rounds(self):
+        rule = ni.normalize_rule()
+        b, a = dataset()
+        def stamp(rows, t0):
+            return [dict(r, ts=t0 + i) for i, r in enumerate(rows)]
+        sep = ni.verdict(stamp(b, 1000), stamp(a, 100000), rule)
+        mixed = ni.verdict(stamp(b, 1000), stamp(a, 1001), rule)
+        unstamped = ni.verdict(b, a, rule)
+        self.assertTrue(any("separate time windows" in w for w in sep["warnings"]))
+        self.assertFalse(any("separate time windows" in w for w in mixed["warnings"]))
+        self.assertFalse(any("separate time windows" in w for w in unstamped["warnings"]))
+
     def test_park_on_recall_bound(self):
         b, a = self.files(arm_miss=6)  # 12 of 80 rows lost, -15 pp
         code, v = run([b, a, "--commands-dir", self.w.commands])
