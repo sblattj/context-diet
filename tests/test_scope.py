@@ -190,6 +190,32 @@ class StartTokensTests(EnvCase):
         self.assertEqual(self.starts("--all-projects", "--last", "10"), [1000, 2000, 3000, 7777])
         self.assertEqual(self.starts("--dir", self.sessdir(self.there)), [7777])
 
+    def att(self, kind, **kw):
+        return {"type": "attachment", "attachment": dict(type=kind, **kw)}
+
+    def req(self, mid, total):
+        e = asst(total)
+        e["message"]["id"] = mid
+        return e
+
+    def test_settled_is_first_request_after_the_skill_listing(self):
+        listing = self.att("skill_listing", content="x" * 400, names=["n" * 4000])
+        late = self.write(self.there, "late", [user("/goal go"), self.att("instructions", files=[{"path": "p" * 999, "content": "y" * 80}]),
+                                               self.req("a", 100), self.req("a", 100), listing, self.req("b", 900), self.req("c", 5000)])
+        r = st.parse(late)
+        self.assertEqual((r["start"], r["settled"]), (100, 900))
+        self.assertEqual(r["blocks"], {"instructions": 20, "skill_listing": 100})  # sent text only, not paths or names
+        rc, out, _ = self.run_main(st.main, [late])
+        self.assertIn("| 100 | 900 |", out)
+        self.assertIn("Median settled: 900 over 1 session(s).", out)
+        same = st.parse(self.write(self.there, "same", [user("hi"), listing, self.req("a", 700), self.req("b", 800)]))
+        self.assertEqual((same["start"], same["settled"]), (700, 700))
+
+    def test_settled_empty_without_a_listing_in_the_first_requests(self):
+        ev = [user("hi")] + [self.req(str(i), 100 + i) for i in range(st.SETTLE_MAX)]
+        r = st.parse(self.write(self.there, "never", ev + [self.att("skill_listing", content="x" * 40), self.req("z", 999)]))
+        self.assertEqual((r["start"], r["settled"], r["blocks"]), (100, None, {}))
+
     def test_missing_project_exits_2(self):
         os.chdir(self.tmp)
         rc, out, err = self.run_main(st.main, [])
