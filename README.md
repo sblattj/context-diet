@@ -8,7 +8,7 @@ S-T: every session pays a fixed "entry fee" of tokens before you type anything. 
 
 | Folder | What it does |
 |---|---|
-| `measure/` | `start_tokens.py` (real start per session from your logs, split by block), `kiro_footprint.py` (Kiro steering/agent footprint and live probe), `probe-interactive.sh` (cost of one built-in tool in a real interactive session), `ablate.sh` (headless component ablation) |
+| `measure/` | `start_tokens.py` (real start per session from your logs, split by block), `codex_start.py` (Codex CLI start per rollout, split by source, per-skill cost, TUI vs exec and model differences), `kiro_footprint.py` (Kiro steering/agent footprint and live probe), `probe-interactive.sh` (cost of one built-in tool in a real interactive session), `ablate.sh` (headless component ablation) |
 | `audit/` | `skill-usage.py` (how often each skill really fired), `audit.py` (suggested `skillOverrides`), `skill-lint.py` (600-char description cap), `mcp-usage.py` (calls per MCP server, suggests `deniedMcpServers`), `size-ratchet.py` (fails when CLAUDE.md, agents or a skill listing grow past a pinned baseline), `memory-lint.py` (lint CLAUDE.md and its `@` imports for dangling pointers, import cycles and duplicated rules), `handoff-lint.py` (fail when a command or skill hidden from the model is referenced as a model handoff) |
 | `ab/` | Skill-trigger A/B: mine prompts from logs, build arms, synthesize missing positives, run, report recall / wrong pick / false fires / McNemar. Rename arms included |
 | `tools/` | `publish-artifact.sh`: publish an Artifact page from a throwaway side session so the Artifact tool can stay off |
@@ -49,6 +49,24 @@ Then follow `docs/RUNBOOK.md`: change one lever, A/B it (`ab/README.md`), keep i
 - `name-only` skills are picked by name alone. Renaming 7 opaque names to trigger-shaped ones took recall on fresh prompts from 49% to 90% (McNemar p<0.0001). A `use-this-skill-when-` prefix added nothing.
 - Built-in skills obey `skillOverrides` too.
 - "Never used" is not "never needed". Hiding 25 never-used skills in one repo cut recall on prompts written for them from 17% to 9% and saved about 100 tokens, because the listing budget refills. `audit.py` only suggests hides with `--hide`; A/B them.
+
+## Codex CLI
+
+```sh
+python3 measure/codex_start.py                         # newest 5 rollouts under $CODEX_HOME (else ~/.codex)
+python3 measure/codex_start.py --last 50 --skills 20   # wider sample for the differences, 20 biggest skills
+python3 measure/codex_start.py --client exec --model MODEL --json
+python3 measure/codex_start.py ROLLOUT.jsonl --cwd ~/proj   # one rollout; AGENTS chain checked for ~/proj
+```
+
+Reads rollouts only; it never runs Codex or writes under `CODEX_HOME`. Per session:
+
+- **First request, exact**: the first `token_count` event's `last_token_usage.input_tokens`. Codex counts cached tokens inside `input_tokens`, so nothing is added. **Start** is that minus the first prompt.
+- **Split by source** (~chars/4 of what the rollout records before the first model response): built-in tool schemas (per namespace, and the code-mode `exec` tool per nested tool), base instructions (counted once), developer instructions, the skills catalog (one row per skill plus header overhead), the AGENTS.md chain, permissions, MCP (only the deferred namespace list loads at start; schemas load on use), environment, and any other tagged block under its own name. `unattributed` is start minus the estimates. It is often negative, since chars/4 runs about 10% high on Codex's tokenizer; the `scaled` column spreads the start over the sources.
+- **Differences**: per source, between clients (`tui`, `exec`, `ide`, `subagent`) within one model and CLI version, and between models within one client and version. Sources that depend on config or cwd (role prompts, AGENTS, permissions, environment) are marked, since they can differ for reasons other than the client. Subagent rollouts are skipped unless `--include-subagents`.
+- **AGENTS chain**: `CODEX_HOME/AGENTS.override.md` or `AGENTS.md`, then each directory from the project root down to the cwd, each marked by whether its text is in the rollout.
+
+What it found on one setup: tool schemas ~29%, skills ~25%, AGENTS ~19%, base instructions ~19% of a 32k start. A smaller model got shorter skill descriptions (5.6k vs 8.9k for the same skills) and base instructions change size per model, so compare like with like. Older CLIs don't log tool schemas; they show as `n/l` and land in `unattributed`.
 
 ## Kiro
 

@@ -62,6 +62,14 @@ Your history already has the answer. For each main-session JSONL under `~/.claud
 
 `/context` also works, but it reports per-category estimates.
 
+### Codex CLI: start context from rollouts
+
+Codex writes every session to `$CODEX_HOME/sessions/**/rollout-*.jsonl`. The first `token_count` event's `last_token_usage.input_tokens` is the exact first request (cached tokens are already inside it). `measure/codex_start.py` reads it and splits the start by what the rollout logged before the model's first reply. Traps it handles for you:
+
+- Cut at the first model response, not at the `token_count`: the reply and its tool output sit in between and were not in the first request.
+- `session_meta.base_instructions` is also logged as the first developer message on newer CLIs; it is sent once. `world_state` repeats AGENTS, skills and tools as a snapshot and is never counted.
+- Compare TUI and `exec` within one model and CLI version, and read which block differs: a role prompt, the permission text or the cwd's AGENTS files can make the gap, not the client.
+
 ### Headless ablation: what each part costs
 
 `measure/ablate.sh -m MODEL_ID` (the model is required; name an explicit id) runs a trivial prompt with `claude -p --output-format json`, then switches off one part at a time (MCP, memory, skills, everything down to the floor). The drop is that part's cost. Results land in a JSONL you can tail.
