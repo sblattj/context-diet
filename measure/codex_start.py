@@ -3,7 +3,8 @@
 
 first request = the first token_count event's last_token_usage.input_tokens (exact; Codex counts
                 cached tokens inside input_tokens, so nothing is added). info:null events are skipped;
-                a provider that reports input_tokens 0 gives no usable number and the rollout is skipped.
+                a provider that reports input_tokens 0 (or a count below half of what the rollout
+                logged before the first reply) gives no usable number and the rollout is skipped.
 start         = first request minus the first user prompt (~chars/4), including any <skill> text or
                 <image> placeholder the prompt brought in. Image tokens themselves are not estimated.
 Sources       ~ chars/4 of every item the rollout records before the first model response:
@@ -261,6 +262,8 @@ def parse_rollout(path):
     estimated = sum(sources.values()) if split else None
     prompt_tokens = _tok(prompt_chars) if prompt_chars else 0
     start = first - prompt_tokens if split else None
+    if split and (start <= 0 or first < estimated / 2):
+        return None  # a provider reporting a token or two: not a real count of this request
     return {
         "file": path, "when": meta.get("timestamp"), "client": client_of(meta),
         "originator": meta.get("originator"), "source": meta.get("source"),

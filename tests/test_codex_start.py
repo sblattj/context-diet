@@ -192,7 +192,7 @@ class ParseTests(Base):
     def test_unattributed_is_exact_minus_estimates_and_can_be_negative(self):
         r = cs.parse_rollout(self.make(first=9000))
         self.assertEqual(r["unattributed"], r["start"] - r["estimated"])
-        low = cs.parse_rollout(self.make(first=1000))
+        low = cs.parse_rollout(self.make(first=1900))   # chars/4 runs high
         self.assertLess(low["unattributed"], 0)
 
     def test_null_info_skipped_and_fresh_flag(self):
@@ -409,6 +409,22 @@ class ReviewFixTests(Base):
         self.assertFalse(self._insert_after_meta({"type": "compacted", "payload": {"message": "summary"}})["split"])
         self.assertFalse(self._insert_after_meta(msg("assistant", "parent reply"))["split"])
 
+    def test_forked_from_id_alone_drops_the_split(self):
+        p = self.make()
+        with open(p, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        meta = json.loads(lines[0])
+        meta["payload"]["forked_from_id"] = "parent-id"
+        lines[0] = json.dumps(meta) + "\n"
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        self.assertFalse(cs.parse_rollout(p)["split"])
+
+    def test_implausibly_small_first_count_is_unusable(self):
+        self.assertIsNone(cs.parse_rollout(self.make(first=1)))
+        self.assertIsNone(cs.parse_rollout(self.make(first=800)))    # under half the ~2.2k logged
+        self.assertIsNotNone(cs.parse_rollout(self.make(first=4000)))
+
     def test_normal_rollout_has_split(self):
         self.assertTrue(cs.parse_rollout(self.make())["split"])
 
@@ -465,6 +481,11 @@ class ReviewFixTests(Base):
     def test_tool_detail_adds_up_to_tool_schemas_with_non_ascii(self):
         r = cs.parse_rollout(self.make(tool_desc="caf\u00e9 " * 200))
         self.assertEqual(sum(r["tools_detail"].values()), r["sources"]["tool_schemas"])
+        p = self.make(tool_desc="caf\u00e9 " * 200)
+        with open(p, encoding="utf-8") as fh:
+            tools = next(json.loads(l)["payload"]["tools"] for l in fh if '"additional_tools"' in l)
+        want = sum((len(json.dumps(ns, ensure_ascii=False))) for ns in tools)
+        self.assertEqual(cs.parse_rollout(p)["sources"]["tool_schemas"], (want + 3) // 4)
 
     def test_json_says_why_chain_is_missing(self):
         self.make(cwd=os.path.join(self.tmp, "gone"))

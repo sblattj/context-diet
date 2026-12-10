@@ -11,7 +11,7 @@ Release notes for every version are also on the [GitHub releases page](https://g
 - Flags per-source differences between clients (TUI, exec, IDE, subagent) within one model and CLI version, and between models within one client and version; config-dependent sources are marked.
 - Checks the on-disk AGENTS chain (CODEX_HOME, then project root to cwd) against the rollout.
 - Older CLIs that don't log tool schemas show `n/l` and no scaled column.
-- Forked subagent rollouts (parent history copied in) show the exact first request only and stay out of the differences; rollouts whose provider reports `input_tokens` 0 are skipped; `<skill>` and image blocks in the first prompt count as prompt.
+- Forked subagent rollouts (parent history copied in) show the exact first request only and stay out of the differences; rollouts whose provider reports `input_tokens` 0, or a count far below what they logged, are skipped; `<skill>` and image blocks in the first prompt count as prompt.
 
 ### Packaging
 - `plugin.json` version catches up with the tags (it still said 0.3.0 at v0.4.1).
