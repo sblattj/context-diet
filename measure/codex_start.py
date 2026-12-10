@@ -2,8 +2,10 @@
 """What Codex CLI loads before your first prompt, read from its rollouts (read-only).
 
 first request = the first token_count event's last_token_usage.input_tokens (exact; Codex counts
-                cached tokens inside input_tokens, so nothing is added). info:null events are skipped.
-start         = first request minus the first user prompt (~chars/4).
+                cached tokens inside input_tokens, so nothing is added). info:null events are skipped;
+                a provider that reports input_tokens 0 gives no usable number and the rollout is skipped.
+start         = first request minus the first user prompt (~chars/4), including any <skill> text or
+                <image> placeholder the prompt brought in. Image tokens themselves are not estimated.
 Sources       ~ chars/4 of every item the rollout records before the first model response:
                 tool_schemas (additional_tools; not logged by older CLIs), base_instructions (counted once,
                 from session_meta, even when also logged as a developer message), developer_instructions,
@@ -14,7 +16,10 @@ unattributed  = start minus the estimates. It can be negative: tokenizer density
                 and anything the rollout does not record (older CLIs: tool schemas) lands here.
 world_state records are a snapshot of the same content and are never counted. Items after the first
 model response (its reply, tool output) were not in the first request and are not counted either.
-fresh         = the first count's total equals its last usage; a resumed or forked rollout is not fresh.
+fresh         = the rollout starts clean. A forked rollout (forked_from_id, a second session_meta, a
+                compacted record, or a model reply before the first turn_context) carries parent history:
+                it is marked *, shows the exact first request only, with no split, and is left out of the
+                differences. scaled is shown only when tool schemas are logged (else they sit in unattr).
 Differences   : per source, between clients (tui / exec / ide / subagent) within one model and CLI
                 version, and between models within one client and CLI version, when medians differ by
                 at least --min-delta tokens. Config-dependent sources (developer_instructions, agents_md,
@@ -22,6 +27,9 @@ Differences   : per source, between clients (tui / exec / ide / subagent) within
 AGENTS chain  : CODEX_HOME/AGENTS.override.md or AGENTS.md, then from the project root (nearest .git)
                 down to the session cwd, AGENTS.override.md or AGENTS.md per directory, each marked
                 by whether its text appears in the rollout. Files on disk may have changed since.
+                Codex's project_doc_fallback_filenames and project_doc_max_bytes settings are not read.
+A subagent's start includes its task prompt from the parent; an older CLI's built-in multi-agent role
+prompt counts as developer_instructions.
 Usage: codex_start.py [ROLLOUT.jsonl ...] [--codex-home DIR] [--last N] [--client C] [--model M]
                       [--include-subagents] [--skills N] [--min-delta N] [--cwd DIR] [--json]
 Default: the newest 5 non-subagent rollouts under $CODEX_HOME (else ~/.codex)/sessions.
@@ -42,6 +50,7 @@ TAG_OPEN = re.compile(r"^<([A-Za-z_]\w*)[\s/>]")
 TAG_SOURCE = {"skills_instructions": "skills", "permissions instructions": "permissions",
               "tools": "mcp", "environment_context": "environment"}
 AGENTS_PREFIX = "# AGENTS.md instructions"
+PROMPT_TAGS = {"skill", "image"}  # user blocks the first prompt brings in (a named skill's text, image slots)
 # response_item types that belong to the model's reply: the first request ends before them
 RESPONSE_TYPES = {"reasoning", "function_call", "function_call_output", "custom_tool_call",
                   "custom_tool_call_output", "local_shell_call", "web_search_call", "tool_search_call"}
@@ -82,6 +91,8 @@ def classify(role, text):
     m = TAG_EXACT.match(t) or TAG_OPEN.match(t)
     if m:
         tag = m.group(1)
+        if role == "user" and tag in PROMPT_TAGS:
+            return "prompt"
         return TAG_SOURCE.get(tag, "<%s>" % tag)
     if t.startswith(AGENTS_PREFIX):
         return "agents_md"
@@ -124,6 +135,10 @@ def split_exec(desc):
     return out
 
 
+def _js(obj):
+    return json.dumps(obj, ensure_ascii=False)
+
+
 def tool_detail(namespaces):
     chars = {}
     for ns in namespaces:
@@ -137,11 +152,15 @@ def tool_detail(namespaces):
             if name == "exec" and "### `" in desc:
                 for k, v in split_exec(desc).items():
                     chars[k] = chars.get(k, 0) + v
-                chars["exec (schema)"] = len(json.dumps(tool)) - len(desc)
+                chars["exec (schema)"] = len(_js(tool)) - len(desc)
             else:
                 key = "%s.%s" % (prefix, name) if prefix else name
-                chars[key] = chars.get(key, 0) + len(json.dumps(tool))
-    return dict(sorted(((k, _tok(v) if v > 0 else 0) for k, v in chars.items()), key=lambda kv: -kv[1]))
+                chars[key] = chars.get(key, 0) + len(_js(tool))
+    out = {k: _tok(v) if v > 0 else 0 for k, v in chars.items()}
+    rest = _tok(sum(len(_js(ns)) for ns in namespaces)) - sum(out.values())
+    if rest:
+        out["(namespace wrappers, rounding)"] = rest
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
 def parse_rollout(path):
@@ -151,7 +170,8 @@ def parse_rollout(path):
     base_text, prompt_chars = "", 0
     skills, overhead, mcp, detail = [], 0, [], {}
     agents_text, tools_logged, collecting = "", False, True
-    first = fresh = None
+    first = None
+    forked = False
 
     def add(k, n):
         chars[k] = chars.get(k, 0) + n
@@ -171,11 +191,18 @@ def parse_rollout(path):
             typ, pl = ev.get("type"), ev.get("payload")
             pl = pl if isinstance(pl, dict) else {}
             pt = pl.get("type")
-            if typ == "session_meta" and not meta:
+            if typ == "session_meta":
+                if meta:
+                    forked = True  # a second session_meta: parent history copied in
+                    continue
                 meta = pl
+                forked = forked or bool(pl.get("forked_from_id"))
                 bi = pl.get("base_instructions")
                 base_text = bi.get("text", "") if isinstance(bi, dict) else (bi if isinstance(bi, str) else "")
                 cwd = pl.get("cwd")
+                continue
+            if typ == "compacted":
+                forked = True
                 continue
             if typ == "turn_context" and model is None:
                 model, cwd = pl.get("model"), pl.get("cwd") or cwd
@@ -186,18 +213,21 @@ def parse_rollout(path):
                     continue
                 last, total = info.get("last_token_usage") or {}, info.get("total_token_usage") or {}
                 first = last.get("input_tokens")
-                fresh = total.get("input_tokens") == first
+                if total.get("input_tokens") != first:
+                    forked = True
                 break
             if typ != "response_item" or not collecting:
                 continue
             if pt == "additional_tools":
                 tools_logged = True
                 for ns in pl.get("tools") or []:
-                    add("tool_schemas", len(json.dumps(ns)))
+                    add("tool_schemas", len(_js(ns)))
                 detail = tool_detail(pl.get("tools") or [])
             elif pt == "message":
                 role = pl.get("role")
                 if role not in ("developer", "user", "system"):
+                    if model is None:
+                        forked = True  # a reply before this session's first turn: parent history
                     collecting = False  # the model's reply: the first request ended before it
                     continue
                 for c in pl.get("content") or []:
@@ -220,22 +250,26 @@ def parse_rollout(path):
                         agents_text += text
             elif pt in RESPONSE_TYPES:
                 collecting = False
-    if first is None:
-        return None
-    if base_text:
+    if not first:
+        return None  # no count, or a provider that reports input_tokens 0
+    split = not forked
+    if base_text and split:
         add("base_instructions", len(base_text))
+    if not split:
+        chars, skills, overhead, mcp, detail, prompt_chars = {}, [], 0, [], {}, 0
     sources = {k: _tok(v) for k, v in chars.items()}
-    estimated = sum(sources.values())
+    estimated = sum(sources.values()) if split else None
     prompt_tokens = _tok(prompt_chars) if prompt_chars else 0
-    start = first - prompt_tokens
+    start = first - prompt_tokens if split else None
     return {
         "file": path, "when": meta.get("timestamp"), "client": client_of(meta),
         "originator": meta.get("originator"), "source": meta.get("source"),
+        "model_provider": meta.get("model_provider"),
         "cli_version": meta.get("cli_version"), "model": model, "cwd": cwd,
-        "first_request": first, "prompt_tokens": prompt_tokens, "start": start, "fresh": bool(fresh),
-        "tools_logged": tools_logged,
+        "first_request": first, "prompt_tokens": prompt_tokens, "start": start, "fresh": split,
+        "split": split, "tools_logged": tools_logged,
         "sources": dict(sorted(sources.items(), key=lambda kv: -kv[1])),
-        "estimated": estimated, "unattributed": start - estimated,
+        "estimated": estimated, "unattributed": start - estimated if split else None,
         "tools_detail": detail, "skills": sorted(skills, key=lambda s: -s["tokens"]),
         "skills_overhead": overhead, "mcp_namespaces": mcp, "_agents_text": agents_text,
     }
@@ -272,7 +306,7 @@ def _compare(rows, kind, group_key, label_key, min_delta):
 def differences(rows, min_delta=200):
     """Per-source differences between clients (same model and CLI version) and between models
     (same client and CLI version)."""
-    rows = [r for r in rows if r]
+    rows = [r for r in rows if r and r["split"]]
     return (_compare(rows, "client", lambda r: (r["model"], r["cli_version"]), lambda r: r["client"], min_delta)
             + _compare(rows, "model", lambda r: (r["client"], r["cli_version"]), lambda r: r["model"], min_delta))
 
@@ -341,9 +375,14 @@ def fmt(n):
 
 
 def render(rows, diffs, chain, top_skills, cwd=None):
-    L = ["| When | Client | Model | CLI | First req | Start | " + " | ".join(SHORT[c] for c in COLUMNS)
+    L = ["| When (UTC) | Client | Model | CLI | First req | Start | " + " | ".join(SHORT[c] for c in COLUMNS)
          + " | other | unattr |", "|---" * (len(COLUMNS) + 8) + "|"]
     for r in rows:
+        if not r["split"]:
+            L.append("| %s | %s | %s | %s | %s* | - | %s |  |  |" % (
+                (r["when"] or "")[:16].replace("T", " "), r["client"], r["model"], r["cli_version"],
+                format(r["first_request"], ","), " | ".join("-" for _ in COLUMNS)))
+            continue
         other = sum(v for k, v in r["sources"].items() if k not in COLUMNS)
         cells = [fmt(r["sources"][c]) if c in r["sources"] else ("n/l" if c == "tool_schemas" else "0")
                  for c in COLUMNS]
@@ -351,17 +390,27 @@ def render(rows, diffs, chain, top_skills, cwd=None):
             (r["when"] or "")[:16].replace("T", " "), r["client"], r["model"], r["cli_version"],
             format(r["first_request"], ","), "" if r["fresh"] else "*", format(r["start"], ","),
             " | ".join(cells), fmt(other), format(r["unattributed"], ",")))
-    L.append("First req is exact (* = not a fresh start). Sources are ~chars/4; n/l = tool schemas not logged "
-             "by this CLI (they sit in unattr).")
+    L.append("First req is exact (* = forked rollout with parent history: exact number only, no split). "
+             "Sources are ~chars/4; n/l = tool schemas not logged by this CLI (they sit in unattr).")
     r = rows[0]
+    if not r["split"]:
+        L += ["", "Newest session: %s" % r["file"],
+              "  first request %s tokens (exact); no split: a forked rollout carries its parent's history."
+              % format(r["first_request"], ",")]
+        return "\n".join(L + _render_diffs(diffs))
+    scaled = r["tools_logged"] and r["estimated"]
+    scale = float(r["start"]) / r["estimated"] if scaled else 0.0
     L += ["", "Newest session: %s" % r["file"],
           "  %-28s %8s %8s %7s" % ("source", "~chars/4", "scaled", "share")]
-    scale = float(r["start"]) / r["estimated"] if r["estimated"] else 0.0
     for k, v in r["sources"].items():
-        L.append("  %-28s %8s %8s %6.1f%%" % (k, format(v, ","), format(int(round(v * scale)), ","),
+        L.append("  %-28s %8s %8s %6.1f%%" % (k, format(v, ","), format(int(round(v * scale)), ",") if scaled else "-",
                                              100.0 * v / r["estimated"] if r["estimated"] else 0))
-    L.append("  %-28s %8s   (start minus the ~chars/4 sum; scaled = each source x %.3f so they add up to the start)"
-             % ("unattributed", format(r["unattributed"], ","), scale))
+    if scaled:
+        L.append("  %-28s %8s   (start minus the ~chars/4 sum; scaled = each source x %.3f so they add up to the start)"
+                 % ("unattributed", format(r["unattributed"], ","), scale))
+    else:
+        L.append("  %-28s %8s   (start minus the ~chars/4 sum; not scaled: this CLI does not log tool schemas, "
+                 "so unattributed holds them)" % ("unattributed", format(r["unattributed"], ",")))
     L.append("  %-28s %8s   (first prompt, not part of the start)" % ("prompt", format(r["prompt_tokens"], ",")))
     if r["tools_detail"]:
         L += ["", "Tool schemas, biggest first:"]
@@ -381,15 +430,19 @@ def render(rows, diffs, chain, top_skills, cwd=None):
         if not chain:
             L.append("  none found")
         for c in chain:
-            L.append("  %6d  %s%s" % (c["tokens"], c["path"], "" if c["in_rollout"] else "  NOT IN ROLLOUT (changed since, or not loaded)"))
-    L += ["", "Differences (median tokens, >= threshold):"]
+            L.append("  %6d  %s%s" % (c["tokens"], c["path"], "" if c["in_rollout"] else "  NOT IN ROLLOUT (changed since, not loaded, or cut by project_doc_max_bytes)"))
+    return "\n".join(L + _render_diffs(diffs))
+
+
+def _render_diffs(diffs):
+    L = ["", "Differences (median tokens, >= threshold; forked rollouts left out):"]
     if not diffs:
         L.append("  none (compare more sessions with --last N, or none differ)")
     for d in diffs:
         vals = ", ".join("%s %s (n=%d)" % (k, format(v, ","), d["sessions"][k]) for k, v in sorted(d["values"].items()))
         L.append("  %s [%s] %s: %s%s" % (d["kind"], d["group"], d["source"], vals,
                                         "  (config-dependent)" if d["config_dependent"] else ""))
-    return "\n".join(L)
+    return L
 
 
 def main(argv=None):
@@ -420,7 +473,7 @@ def main(argv=None):
             if len(rows) >= a.last:
                 break
     if not rows:
-        print("no rollouts with a token_count found (%s)" % (", ".join(a.files) if a.files else os.path.join(home, "sessions")),
+        print("no rollouts with a usable token_count found (none logged, or input_tokens 0) (%s)" % (", ".join(a.files) if a.files else os.path.join(home, "sessions")),
               file=sys.stderr)
         return 2
     diffs = differences(rows, a.min_delta)
@@ -428,7 +481,9 @@ def main(argv=None):
     chain = match_chain(agents_chain(home, cwd), rows[0]["_agents_text"]) if cwd and os.path.isdir(cwd) else None
     if a.json:
         print(json.dumps({"codex_home": home, "sessions": [public(r) for r in rows], "differences": diffs,
-                          "agents_chain": [public(c) for c in chain] if chain is not None else None}, indent=1))
+                          "agents_chain": [public(c) for c in chain] if chain is not None else None,
+                          "agents_chain_note": None if chain is not None else
+                          "skipped: the session cwd %s no longer exists (pass --cwd DIR)" % cwd}, indent=1))
         return 0
     print(render(rows, diffs, chain, a.skills, cwd))
     return 0

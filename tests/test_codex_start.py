@@ -69,15 +69,24 @@ def token_count(n, total=None, cached=0):
 def rollout(path, originator="codex-tui", source="cli", model="model-a", version="0.174.0",
             log_tools=True, base_as_message=True, dev_extra=(ROLE,), skills=None, first=9000,
             prompt="Reply with OK.", tool_output_before_count=True, null_first=False, total=None,
-            internal=False, cwd="/work/proj", agents=AGENTS, timestamp="2026-12-07T17:28:35.000Z"):
-    ev = [{"type": "session_meta", "payload": {
-        "id": "00000000-0000-0000-0000-000000000000", "timestamp": timestamp, "cwd": cwd,
-        "originator": originator, "cli_version": version, "source": source,
-        "base_instructions": {"text": BASE, "provenance": {"type": "model", "model": model}}}},
-        {"type": "event_msg", "payload": {"type": "task_started"}}]
+            internal=False, cwd="/work/proj", agents=AGENTS, timestamp="2026-12-07T17:28:35.000Z",
+            reply="assistant", fork=False, prompt_extra=(), provider="openai", tool_desc=None):
+    meta = {"id": "00000000-0000-0000-0000-000000000000", "timestamp": timestamp, "cwd": cwd,
+            "originator": originator, "cli_version": version, "source": source, "model_provider": provider,
+            "base_instructions": {"text": BASE, "provenance": {"type": "model", "model": model}}}
+    if fork:
+        meta["forked_from_id"] = "11111111-1111-1111-1111-111111111111"
+    ev = [{"type": "session_meta", "payload": meta}]
+    if fork:  # a forked subagent: the parent's history is copied in first, parent reply included
+        ev += [{"type": "session_meta", "payload": dict(meta, id="parent")},
+               msg("user", "parent prompt " + "q" * 400), msg("assistant", "parent reply")]
+    ev.append({"type": "event_msg", "payload": {"type": "task_started"}})
     if log_tools:
+        tools = tools_payload()
+        if tool_desc is not None:
+            tools[1]["tools"][0]["description"] = tool_desc
         ev.append({"type": "response_item", "payload": {"type": "additional_tools", "role": "developer",
-                                                        "tools": tools_payload()}})
+                                                        "tools": tools}})
     if base_as_message:
         ev.append(msg("developer", BASE))
     dev = list(dev_extra) + [skills if skills is not None else skills_block(), PERMS, DEFERRED]
@@ -89,9 +98,15 @@ def rollout(path, originator="codex-tui", source="cli", model="model-a", version
     ev.append({"type": "world_state", "payload": {"full": True, "state": {
         "agents_md": {"text": "X" * 50000}, "skills": {"includeInstructions": True}}}})
     ev.append({"type": "turn_context", "payload": {"model": model, "cwd": cwd, "approval_policy": "never"}})
-    ev.append(msg("user", prompt))
+    ev.append(msg("user", *(list(prompt_extra) + [prompt])))
     if null_first:
         ev.append({"type": "event_msg", "payload": {"type": "token_count", "info": None}})
+    if reply == "reasoning":
+        ev.append({"type": "response_item", "payload": {"type": "reasoning", "summary": []}})
+        ev.append(msg("developer", "<late_block>" + "L" * 4000 + "</late_block>"))
+    elif reply == "function_call":
+        ev.append({"type": "response_item", "payload": {"type": "function_call", "name": "x", "arguments": "{}"}})
+        ev.append(msg("developer", "<late_block>" + "L" * 4000 + "</late_block>"))
     ev.append(msg("assistant", "OK"))
     ev.append({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "input": "x"}})
     if tool_output_before_count:
@@ -362,6 +377,108 @@ class CliTests(Base):
         after = {f: os.path.getmtime(os.path.join(dp, f)) for dp, _, fs in os.walk(self.home) for f in fs}
         self.assertEqual(before, after)
 
+
+
+class ReviewFixTests(Base):
+    def test_zero_usage_count_is_unusable(self):
+        r = cs.parse_rollout(self.make(first=0, provider="proxy"))
+        self.assertIsNone(r)
+
+    def test_model_provider_is_reported(self):
+        self.assertEqual(cs.parse_rollout(self.make(provider="openai"))["model_provider"], "openai")
+
+    def test_forked_rollout_is_not_fresh_and_has_no_split(self):
+        r = cs.parse_rollout(self.make(fork=True, first=12000))
+        self.assertFalse(r["fresh"])
+        self.assertFalse(r["split"])
+        self.assertEqual(r["first_request"], 12000)
+        self.assertEqual(r["sources"], {})
+        self.assertIsNone(r["unattributed"])
+
+    def _insert_after_meta(self, record):
+        p = self.make()
+        with open(p, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        lines.insert(1, json.dumps(record) + "\n")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        return cs.parse_rollout(p)
+
+    def test_each_fork_signal_alone_drops_the_split(self):
+        self.assertFalse(self._insert_after_meta({"type": "session_meta", "payload": {"id": "parent"}})["split"])
+        self.assertFalse(self._insert_after_meta({"type": "compacted", "payload": {"message": "summary"}})["split"])
+        self.assertFalse(self._insert_after_meta(msg("assistant", "parent reply"))["split"])
+
+    def test_normal_rollout_has_split(self):
+        self.assertTrue(cs.parse_rollout(self.make())["split"])
+
+    def test_forked_rows_stay_out_of_differences(self):
+        rows = [cs.parse_rollout(self.make(originator="codex_exec", source="exec")),
+                cs.parse_rollout(self.make(fork=True, first=50000))]
+        self.assertEqual(cs.differences(rows), [])
+
+    def test_forked_row_renders_without_split(self):
+        rows = [cs.parse_rollout(self.make(fork=True, first=12000))]
+        out = cs.render(rows, [], None, 5)
+        self.assertIn("no split", out)
+
+    def test_skill_and_image_in_first_prompt_are_prompt(self):
+        skill = "<skill>\n<name>x</name>\n" + "s" * 4000 + "\n</skill>"
+        image = '<image name=[Image #1]>'
+        plain = cs.parse_rollout(self.make())
+        r = cs.parse_rollout(self.make(prompt_extra=(skill, image)))
+        self.assertNotIn("<skill>", r["sources"])
+        self.assertNotIn("<image>", r["sources"])
+        self.assertEqual(r["estimated"], plain["estimated"])
+        self.assertEqual(r["prompt_tokens"], plain["prompt_tokens"] + est_tokens(skill) + est_tokens(image))
+
+    def test_reply_starting_with_reasoning_or_function_call_ends_collection(self):
+        plain = cs.parse_rollout(self.make(tool_output_before_count=False))
+        for kind in ("reasoning", "function_call"):
+            r = cs.parse_rollout(self.make(reply=kind, tool_output_before_count=False))
+            self.assertNotIn("<late_block>", r["sources"], kind)
+            self.assertEqual(r["estimated"], plain["estimated"], kind)
+
+    def test_assistant_reply_alone_ends_collection(self):
+        r = cs.parse_rollout(self.make(tool_output_before_count=False))
+        p = r["file"]
+        with open(p, encoding="utf-8") as fh:
+            lines = [l for l in fh if '"custom_tool_call"' not in l]
+        lines.insert(len(lines) - 2, json.dumps(msg("developer", "<late_block>" + "L" * 4000 + "</late_block>")) + "\n")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        self.assertNotIn("<late_block>", cs.parse_rollout(p)["sources"])
+
+    def test_no_scaling_when_tool_schemas_not_logged(self):
+        rows = [cs.parse_rollout(self.make(log_tools=False))]
+        out = cs.render(rows, [], None, 5)
+        self.assertIn("not scaled", out)
+        self.assertNotIn("x 1.", out)
+
+    def test_scaling_shown_when_tools_logged(self):
+        r = cs.parse_rollout(self.make(first=4000))
+        out = cs.render([r], [], None, 5)
+        scale = float(r["start"]) / r["estimated"]
+        self.assertIn("x %.3f" % scale, out)
+        self.assertNotAlmostEqual(scale, 1.0, places=2)
+
+    def test_tool_detail_adds_up_to_tool_schemas_with_non_ascii(self):
+        r = cs.parse_rollout(self.make(tool_desc="caf\u00e9 " * 200))
+        self.assertEqual(sum(r["tools_detail"].values()), r["sources"]["tool_schemas"])
+
+    def test_json_says_why_chain_is_missing(self):
+        self.make(cwd=os.path.join(self.tmp, "gone"))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cs.main(["--codex-home", self.home, "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertIsNone(data["agents_chain"])
+        self.assertIn("no longer exists", data["agents_chain_note"])
+
+    def test_when_column_is_labelled_utc(self):
+        out = cs.render([cs.parse_rollout(self.make())], [], None, 5)
+        self.assertIn("When (UTC)", out)
 
 if __name__ == "__main__":
     unittest.main()
