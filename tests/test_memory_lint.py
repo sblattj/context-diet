@@ -130,7 +130,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(json.loads(r.stdout)["findings"][0]["rule"], "ML001")
         self.assertEqual(self.run_cli(good).returncode, 0)
-        self.assertEqual(self.run_cli(os.path.join(self.tmp, "none.md")).returncode, 2)
+        self.assertEqual(self.run_cli(os.path.join(self.tmp, "none.md")).returncode, 3)
 
     def test_warning_only_exits_zero(self):
         p = os.path.join(self.tmp, "w.md")

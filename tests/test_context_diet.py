@@ -248,7 +248,7 @@ class SkillUsageTests(TmpCase):
 
     def test_missing_dir(self):
         rc, _, err = self.run_main(usage, [os.path.join(self.tmp, "nope")])
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         self.assertIn("no such transcript directory", err)
 
 
@@ -298,7 +298,7 @@ class SkillLintTests(TmpCase):
 
     def test_no_files(self):
         rc, _, err = self.run_main(lint, [self.tmp])
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
 
 
 class LeanAgentTests(unittest.TestCase):

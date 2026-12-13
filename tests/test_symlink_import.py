@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-SCRIPTS = ["measure/start_tokens.py", "ab/mine.py", "audit/audit.py",
+SCRIPTS = ["measure/start_tokens.py", "ab/mine.py", "ab/make_arms.py",
+           "ab/make_rename_arms.py", "ab/report.py", "ab/noninferiority.py", "audit/audit.py",
            "audit/skill-usage.py", "audit/skill-lint.py", "audit/memory-lint.py",
            "audit/handoff-lint.py"]
 

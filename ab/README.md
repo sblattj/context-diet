@@ -1,6 +1,6 @@
 # Skill-trigger A/B pipeline
 
-Measures whether a skill-visibility change (for example moving skills to `name-only` in `skillOverrides`) still lets the model pick the right skill, using **real prompts mined from your own session logs**. Part of the context-diet kit (see [docs/CONTEXT-DIET.md](../docs/CONTEXT-DIET.md)). Python 3.9+, standard library only. Order: mine, filter, make_arms, synth (optional), run, report.
+Measures whether a skill-visibility change (for example moving skills to `name-only` in `skillOverrides`) still lets the model pick the right skill, using **real prompts mined from your own session logs**. Part of the context-diet kit (see [docs/CONTEXT-DIET.md](../docs/CONTEXT-DIET.md)). Python 3.9+, standard library only. Order: mine, filter, arms, synth (optional), run, report. Run every step as `cdiet ab STEP` (`cdiet ab mine`, `cdiet ab arms`, ...); the old script paths (`python3 ab/mine.py`) still work with the same flags and exit codes. The diagram below uses the script names.
 
 ```
 transcripts --mine.py--> candidates.jsonl --filter.py--> cases.jsonl --run.py--> results.jsonl --report.py--> tables
@@ -9,62 +9,80 @@ transcripts --mine.py--> candidates.jsonl --filter.py--> cases.jsonl --run.py-->
 
 ## Billing: unset `ANTHROPIC_API_KEY`
 
-Every model call is `claude -p ...` in a subprocess. With `ANTHROPIC_API_KEY` set, Claude Code bills that API key; without it, your subscription login is used. `filter.py`, `run.py` and `quick_ab.py` **strip the key from the child environment by default**; `--keep-api-key` disables that. Every call has a hard wall-clock `--deadline` (the whole process group is killed) and bounded output (captured stdout is capped; `filter.py` also sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS`).
+Every model call is `claude -p ...` in a subprocess. With `ANTHROPIC_API_KEY` set, Claude Code bills that API key; without it, your subscription login is used. Every model command (`filter`, `synth`, `run`, `quick`, `suite`, and `client probe` / `run`) **strips the key from the child environment by default**; `--keep-api-key` disables that (`suite` passes it on to `run`). `client` strips only `ANTHROPIC_API_KEY`: before, it passed through to every client. Other variables such as `OPENAI_API_KEY` are untouched. Every call has a hard wall-clock `--deadline` (the whole process group is killed) and bounded output (captured stdout is capped; `filter.py` also sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS`).
 
 ## Model: always explicit
 
-`filter.py`, `synth.py`, `run.py` and `quick_ab.py` require `--model` and have no implicit default. Name an explicit model id (`MODEL_ID` below); the bare alias `haiku` is rejected. Any other value is passed through to `claude --model`. Pin the same id across arms and rounds so results compare.
+`filter`, `synth`, `run`, `quick`, `suite` and `client probe` / `run` require `--model` and have no implicit default. Name an explicit model id (`MODEL_ID` below); the bare alias `haiku` is rejected. Any other value is passed through to `claude --model`. Pin the same id across arms and rounds so results compare.
+
+## Shared flags
+
+Every `cdiet ab` step takes `--config-dir DIR` (exports `CLAUDE_CONFIG_DIR` for the step), `--now ISO` and `--quiet` (drops informational notes; warnings and errors still print). `report`, `verdict` and `client check` also take `--json`, and the JSON carries a `"command"` key. The model steps (`filter`, `synth`, `run`, `quick`, `suite`, `client probe` / `run`) add:
+
+- `--dry-run`: print `dry-run: planned model calls = N` and the first command line, call nothing. It needs no `claude` binary. `client --dry-run` prints the planned client command lines and the run count.
+- `--keep-api-key`: see Billing.
+- `--deadline SECS`: hard wall-clock limit per call; must be greater than 0.
+
+A missing `claude` binary exits 3, not a crash.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | findings: `verdict` park, errored runs in `quick`, an arm over the error cap in `suite`, a failed selftest or check |
+| 2 | usage: bad flags, a bad `--set`, a malformed prompts line, a refused path, bad input, a rule mismatch |
+| 3 | environment: missing dir, file or binary (skills dir, base settings, results, rule, hidden file, `claude`), no sessions for the scope, an arm build or `run.py` failure inside `suite` |
 
 ## Walkthrough
 
 ```sh
-cd ab
-
 # 1. Mine. Default root: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects.
-python3 mine.py --all-projects --out work/candidates.jsonl --days 30 --max-negatives 150
+cdiet ab mine --all-projects --out work/candidates.jsonl --since 30 --max-negatives 150
 ```
-Scope: without `--all-projects`, `mine.py` reads only the current directory's project (`<root>/<slug of cwd>`, slug = absolute path with every non-alphanumeric char turned into `-`), or the one named by `--project PATH`, and exits 2 if that project has no session dir. An explicit root (`mine.py /some/projects ...`) is scoped the same way; a directory that directly holds `.jsonl` files, or an explicit file, is read as-is.
+Scope: without `--all-projects`, `mine.py` reads only the current directory's project (`<root>/<slug of cwd>`, slug = absolute path with every non-alphanumeric char turned into `-`), or the one named by `--project PATH`, and exits 3 if that project has no session dir. `--since DAYS` is the window (`--days` is a deprecated alias; 0 keeps everything). An explicit root (`mine.py /some/projects ...`) is scoped the same way; a directory that directly holds `.jsonl` files, or an explicit file, is read as-is.
 
-A user prompt whose turn called `Skill(x)` is a positive labelled `x` (several skills in one turn: any is accepted). Short prompts whose turn called no skill are negatives. Positives that literally name the skill get `explicit: true`. Typed slash commands, tool results, meta/caveat messages and subagent (sidechain) turns are skipped; prompts are de-duplicated. Headless sessions (`claude -p`, SDK: any `entrypoint` other than `cli`) are skipped too, because those are your own A/B and eval runs; `--include-headless` keeps them.
+A user prompt whose turn called `Skill(x)` is a positive labelled `x` (several skills in one turn: any is accepted). Short prompts whose turn called no skill are negatives. Positives that literally name the skill get `explicit: true`. Typed slash commands, tool results, meta/caveat messages and subagent (sidechain) turns are skipped; prompts are de-duplicated. Headless sessions (`claude -p`, SDK: any `entrypoint` other than `cli`) are skipped too, because those are your own A/B and eval runs; `--all-entrypoints` keeps them (`--include-headless` is a deprecated alias).
 
 ```sh
 # 2. Filter with a cheap judge (batches of 25; keeps prompts understandable without prior context)
-python3 filter.py work/candidates.jsonl --out work/cases.jsonl --model MODEL_ID
+cdiet ab filter work/candidates.jsonl --out work/cases.jsonl --model MODEL_ID
 ```
 Mined negatives are noisy (some no-skill turns *should* have used a skill): relabel by hand before trusting the negative fire rate.
 
 **Selftest.** Before judging anything, `filter.py` runs the judge on 12 committed, clear-cut prompts (`ab/fixtures/selftest/filter.jsonl`: 6 self-contained requests it must keep, 6 replies or noise it must drop). It aborts with `ABORT: judge selftest failed ...` (exit 1) if agreement with the labels is below `--selftest-min` (default 10 of 12). Every disagreement is printed. This catches judge drift, which would otherwise silently bias which prompts reach the recall arms. `--selftest` runs only the check (exit 0 pass, 1 fail); `--no-selftest` skips it. The selftest costs 1 model call, reported in the final summary line (`N selftest calls`).
 
 ```sh
-python3 filter.py --selftest --model MODEL_ID
+cdiet ab filter --selftest --model MODEL_ID
 ```
 
 ```sh
 # 2b. Synthetic positives for skills with no (or too few) mined positives (the issue added 14)
-python3 synth.py work/cases.jsonl --skills-dir "$HOME/.claude/skills" --arms work/arms/*.json \
+cdiet ab synth work/cases.jsonl --skills-dir "$HOME/.claude/skills" --arms work/arms/*.json \
     --min-positives 1 --per-skill 2 --model MODEL_ID
 ```
 Appends `"synthetic": true` positives (same schema, `explicit: false`) to `cases.jsonl`, generated from each skill's name and description through the same `claude -p` path as `filter.py` (your `--model`, deadline, key stripped). Prompts that name the skill, duplicates of existing cases, and skills hidden from the model (`user-invocable-only`/`off` in any `--arms` file, or `disable-model-invocation: true`) are skipped. `--min-positives` defaults to 1 and `--per-skill` to 2. `--dry-run` lists what would be generated. Run it after `make_arms.py` so `--arms` exists, and re-run `run.py` afterwards (it only runs the new cases). `report.py` excludes synthetic cases by default (`--synthetic include|only` to change) and prints their recall on a separate line, so real recall is not inflated.
 
-**Selftest.** `synth.py` first generates 3 prompts for a synthetic fixture skill (`ab/fixtures/selftest/synth.json`). It aborts (exit 1) unless the reply parses, has exactly 3 non-empty prompts, and none contains the skill's literal name. One PASS/FAIL line per check. `python3 synth.py --selftest --model MODEL_ID` runs only the check; `--no-selftest` skips it (`--dry-run` makes no calls, so it never runs it). The call count appears in the summary line.
+**Selftest.** `synth.py` first generates 3 prompts for a synthetic fixture skill (`ab/fixtures/selftest/synth.json`). It aborts (exit 1) unless the reply parses, has exactly 3 non-empty prompts, and none contains the skill's literal name. One PASS/FAIL line per check. `cdiet ab synth --selftest --model MODEL_ID` runs only the check; `--no-selftest` skips it (`--dry-run` makes no calls, so it never runs it). The call count appears in the summary line.
 
 ```sh
 # 3. Arms: complete skillOverrides maps; each arm pins every skill explicitly. First --arm = baseline.
-python3 make_arms.py --skills-dir "$HOME/.claude/skills" --out work/arms \
+cdiet ab arms --skills-dir "$HOME/.claude/skills" --out work/arms \
     --arm before --arm after --set 'after:jira-*=name-only' --set 'after:rarely-used=name-only'
 # states: on | name-only | user-invocable-only | off. --set is ARM:GLOB=STATE, applied in order.
+# Usage errors exit 2; a missing skills dir, base settings file or no skills found exits 3.
 # To compare against your setup as it is today, start every arm from your settings:
 #   --base-settings ~/.claude/settings.json --arm current --arm after --set 'after:x=name-only'
 
 # 4. Run (resumable; re-run the same command after an interruption)
-python3 run.py --cases work/cases.jsonl --arms work/arms --out work/results.jsonl --reps 2 --workers 3 --model MODEL_ID
+cdiet ab run --cases work/cases.jsonl --arms work/arms --out work/results.jsonl --reps 2 --workers 3 --model MODEL_ID
 tail -f work/results.jsonl.progress     # in another terminal
 ```
 Each run is `claude -p <prompt> --model <id> --settings <arm>.json --tools Skill Read Grep Glob --strict-mcp-config --mcp-config '{"mcpServers":{}}' --max-turns 2 --output-format stream-json --verbose` in an empty temp directory (read-only tools, no MCP: side-effect free). It records the `Skill` tool_use names and the first assistant turn's `usage` (input + cache creation + cache read = start tokens). Results are append-only; keys are `arm|case|rep`; finished keys are skipped, errored keys are retried. Positives whose expected skills are all `user-invocable-only`/`off` in an arm are excluded by design (recorded, no call made). Skills are installed where Claude Code finds them (your user skills dir, or `.claude/skills` under `--cwd`).
 
 ```sh
 # 5. Report
-python3 report.py work/results.jsonl
+cdiet ab report work/results.jsonl
 ```
 Per arm: recall (all / implicit), wrong-skill rate, fire rate on negatives, median start tokens, each with a Wilson 95% CI. For every non-baseline arm: an exact two-sided McNemar test (binomial on discordant pairs) over per-case majority outcomes across reps, plus per-skill regressions. `--json` for machine output, `--baseline NAME` to change the baseline.
 
@@ -76,14 +94,14 @@ With fewer than 2 paired cases the line reads `n/a (k paired cases)`. The same n
 
 ## Is this cut safe? (`noninferiority.py`)
 
-`report.py` describes a round; `noninferiority.py` decides one. It pairs a baseline and a candidate row by `(case, rep)` (two results files, or one file with both arms split by `--arm-field`, default `arm`), drops `--exclude-cases` (a frozen floor list), and splits expected skills into visible and hidden (`--commands-dir` scans for `disable-model-invocation: true`; `--hidden`/`--hidden-file` name them directly).
+`cdiet ab report` describes a round; `cdiet ab verdict` (`noninferiority.py`) decides one. It pairs a baseline and a candidate row by `(case, rep)` (two results files, or one file with both arms split by `--arm-field`, default `arm`), drops `--exclude-cases` (a frozen floor list), and splits expected skills into visible and hidden (`--commands-dir` scans for `disable-model-invocation: true`; `--hidden`/`--hidden-file` name them directly).
 
 ```sh
-python3 noninferiority.py work/base.jsonl work/slim.jsonl --commands-dir .claude/commands --exclude-cases floor.txt
-python3 noninferiority.py work/results.jsonl --base-arm before --arm after --rule rule.json --rule-sha256 HEX --json
+cdiet ab verdict work/base.jsonl work/slim.jsonl --commands-dir .claude/commands --exclude-cases floor.txt
+cdiet ab verdict work/results.jsonl --base-arm before --arm after --rule rule.json --rule-sha256 HEX --json
 ```
 
-Default rule: KEEP iff the `recall_visible` paired delta has a 95% CI lower bound >= -5 pp and neither `wrong_pick` nor `false_fire` is worse beyond its CI (the lower bound of the increase stays <= 0). `--decide`, `--margin-pp`, `--harm-margin-pp`, `--alpha`, `--sides` and `--cluster` change it; `recall_pure_visible` and `recall_mixed` are shown but never decide unless the rule names them, so there is no post-hoc subsetting. Recall is scored conservatively: the baseline hits on any expected skill, the candidate only on a visible one. Output is a text table or a `--json` verdict `{keep, reasons, warnings, metrics: {name: {delta_pp, ci_pp, n, base, arm, discordant, mcnemar_p, pass, decides}}, n, rule, ...}` plus median start tokens and the same savings CI as `report.py`. Exit 0 keep, 1 park, 2 error.
+Default rule: KEEP iff the `recall_visible` paired delta has a 95% CI lower bound >= -5 pp and neither `wrong_pick` nor `false_fire` is worse beyond its CI (the lower bound of the increase stays <= 0). `--decide`, `--margin-pp`, `--harm-margin-pp`, `--alpha`, `--sides` and `--cluster` change it; `recall_pure_visible` and `recall_mixed` are shown but never decide unless the rule names them, so there is no post-hoc subsetting. Recall is scored conservatively: the baseline hits on any expected skill, the candidate only on a visible one. Output is a text table or a `--json` verdict `{keep, reasons, warnings, metrics: {name: {delta_pp, ci_pp, n, base, arm, discordant, mcnemar_p, pass, decides}}, n, rule, ...}` plus median start tokens and the same savings CI as `report.py`. Exit 0 keep, 1 park, 2 usage or rule error (a `--rule-sha256` mismatch included), 3 a results, rule or hidden file is missing. `--json` adds `"command": "ab verdict"`, errors too.
 
 **Pre-registration.** Write the rule before the data:
 
@@ -99,26 +117,37 @@ Record `shasum -a 256 rule.json` with the plan. `--rule` stamps `rule_sha256` in
 
 The default is two-sided 95% (z 1.96, matching the rule above), while `report.py`'s non-inferiority line is one-sided (z 1.645) at the prompt level after rep aggregation, so their bounds differ. `--exclude-cases` and `--commands-dir` given beside a `--rule` without those keys are allowed and not covered by the sha; the resolved `hidden` and `excluded_cases` lists are in the output for audit.
 
+## Testing a candidate from `cdiet plan` / `cdiet apply`
+
+`cdiet apply plan.json --arm diet` writes the full candidate settings to `arms/diet.json` and never touches your live files. Use it as an arm next to your current settings:
+
+```sh
+cdiet ab quick --prompts prompts.tsv --a ~/.claude/settings.json --b arms/diet.json --reps 3 --model MODEL_ID
+cdiet ab run --cases work/cases.jsonl --arms arms/current.json arms/diet.json --out work/results.jsonl --model MODEL_ID
+```
+
+`arms/current.json` is a copy of your live settings (the baseline arm comes first). Add `--dry-run` first to see the call count. Keep the change only if `cdiet ab verdict` says keep. See `docs/RUNBOOK.md` for the whole loop.
+
 ## Quick version
 
 `quick_ab.py` is the single-file check for hand-written prompts (`skill<TAB>prompt` per line) and two settings files:
 ```sh
-python3 quick_ab.py --prompts prompts.tsv --a work/arms/before.json --b work/arms/after.json --reps 3 --model MODEL_ID
+cdiet ab quick --prompts prompts.tsv --a work/arms/before.json --b work/arms/after.json --reps 3 --model MODEL_ID
 ```
-A run that exceeds `--deadline` or exits nonzero is left out of every count, shown as `(N err)` on its row and on an `errored runs:` summary line, and makes the exit code 2. A prompt with no ok runs in an arm is left out of McNemar. Progress lines are flushed, so you can tail a redirected output file while it runs.
+A run that exceeds `--deadline` or exits nonzero is left out of every count, shown as `(N err)` on its row and on an `errored runs:` summary line, and makes the exit code 1 (it was 2). A malformed prompts line exits 2. A prompt with no ok runs in an arm is left out of McNemar. Progress lines are flushed, so you can tail a redirected output file while it runs.
 
 ## Whole suite in one command (`suite.py`)
-`suite.py` wraps steps 3 to 5 for a workspace whose `.claude/skills` (and `.claude/commands`) you want to test. It builds the arms, splits the cases, plans the call count, runs `run.py` arm by arm and writes one report per split.
+`suite.py` wraps steps 3 to 5 for a workspace whose `.claude/skills` (and `.claude/commands`) you want to test. It builds the arms, splits the cases, plans the call count, runs `run.py` arm by arm and writes one report per split. `--keep-api-key` goes through to `run.py`.
 ```sh
-python3 suite.py --workspace ~/scratch/my-project --cases work/cases.jsonl --out work/suite-1 \
+cdiet ab suite --workspace ~/scratch/my-project --cases work/cases.jsonl --out work/suite-1 \
     --model MODEL_ID --arm baseline,control --split splits.json --reps 2 --workers 2 --refuse ~/dev/my-project
-python3 suite.py ... --dry-run        # arms, splits, manifest and planned calls; no model call
+cdiet ab suite ... --dry-run        # prints the planned call count and the first claude command; no model call
 ```
 - Arms: `baseline` (`{"skillOverrides":{}}` in the workspace), `control` and `control-on` (`make_rename_arms.py --control`, `--state on`), `desc-blank` (every skill and command `name-only`), or any arm `.json` you built (its `.meta.json` is copied). Control arms run in a copy of the workspace `.claude`; the workspace itself is only read.
 - Splits: optional `--split` JSON, for example `{"starters": ["deploy", "release"], "slow": {"tags": ["slow"]}}`. A case goes to the first split whose skills meet its expected names or whose tags meet its `tags`; the rest go to `headline`. Cases with `prior_turns` are skipped and listed in the manifest. Cases may use the kit schema (`label`/`skills`) or `kind`/`expected`/`expected_any`.
 - Profiles: optional `--profiles` JSON `{"stock": {"claude_args": ["--setting-sources", "project,local"], "env": {}}}`, merged into every arm meta; each profile gets its own subdir.
 - Output: `manifest.json` (kit sha, workspace sha, cases sha256, counts, planned calls, runner snapshot), `progress.log`, `results-<split>.jsonl`, `report-<split>.txt|json`.
-- Bounds and resume: per-call `--deadline`; the run stops with exit 4 when an arm's errors exceed `--max-error-rate` (default 0.2) of its finished calls. Re-run the same command on the same `--out` to resume: finished keys are skipped, errored keys retried.
+- Bounds and resume: per-call `--deadline`; the run stops with exit 1 (it was 4) when an arm's errors exceed `--max-error-rate` (default 0.2) of its finished calls. Other exits: a refused path is 2 (it was 3); a failed arm build or a failed `run.py` is 3. Re-run the same command on the same `--out` to resume: finished keys are skipped, errored keys retried.
 - Snapshot: run as a script, `suite.py` copies `ab/*.py` to a private temp dir and re-executes from there, so editing the kit mid-run cannot change a live run. The manifest records the snapshot path and `runner_sha256`; the snapshot is removed on exit.
 
 Tests: `ab/tests/test_suite.py` (the fake `claude`; no network).
@@ -140,8 +169,8 @@ For a `name-only` skill the name is all the model sees. `make_rename_arms.py` bu
 
 ```sh
 echo '{"boil-the-ocean": "going-all-in-or-about-to-claim-done"}' > renames.json
-python3 make_rename_arms.py --skills-dir ~/.claude/skills --base arms/before.json --rename renames.json --name renamed --out arms
-python3 run.py --arms arms/before.json arms/renamed.json --cases work/cases.jsonl --reps 3 --model MODEL_ID --out work/results.jsonl
+cdiet ab rename-arms --skills-dir ~/.claude/skills --base arms/before.json --rename renames.json --name renamed --out arms
+cdiet ab run --arms arms/before.json arms/renamed.json --cases work/cases.jsonl --reps 3 --model MODEL_ID --out work/results.jsonl
 ```
 
 Write the test prompts from the SKILL.md with a writer that never sees the new names, or the arm wins by construction. Measured once (7 opaque names, 35 fresh prompts x 3 reps): recall 49% -> 90%, McNemar p < 0.0001, other skills flat. A `use-this-skill-when-` prefix (`--prefix`) gained nothing over the same names and cost ~300 start tokens.
@@ -151,7 +180,7 @@ Write the test prompts from the SKILL.md with a writer that never sees the new n
 A round where nothing regresses might only mean the prompts were easy. A control arm proves the harness can see a loss. Setting skills to `off` does not work: those positives are excluded by design, so no calls are made. Instead every skill stays callable but loses its signal. It is renamed to an opaque `skill-NN` and set to `name-only`.
 
 ```sh
-python3 make_rename_arms.py --skills-dir ~/.claude/skills --base arms/before.json --control --out arms
+cdiet ab rename-arms --skills-dir ~/.claude/skills --base arms/before.json --control --out arms
 ```
 
 This writes `arms/control.json`, `arms/control.meta.json` (`"control": true`) and the renamed copies. `--name` changes the arm name.
@@ -176,11 +205,13 @@ A run "fires" skill X when the agent's tool calls name a path ending in `/X/SKIL
 
 ```sh
 R=/path/to/arms-codex
-python3 run_client.py build --client codex --arms-root $R          # build + free check, no model call
-python3 run_client.py probe --arms-root $R --arm listed --prompt "Read the SKILL.md of the skill named readback and summarize it."
-python3 run_client.py run --arms-root $R --cases work/cases.jsonl --out work/codex-results.jsonl --reps 2
-python3 report.py work/codex-results.jsonl --synthetic include
+cdiet ab client build --client codex --arms-root $R          # build + free check, no model call
+cdiet ab client probe --arms-root $R --model MODEL_ID --arm listed --prompt "Read the SKILL.md of the skill named readback and summarize it."
+cdiet ab client run --arms-root $R --model MODEL_ID --cases work/cases.jsonl --out work/codex-results.jsonl --reps 2
+cdiet ab report work/codex-results.jsonl --synthetic include
 ```
+
+`probe` and `run` are MODEL commands: `--model ID` is required, `--dry-run` prints the planned client command lines and spawns nothing (with `--json` it prints the planned argv), and `ANTHROPIC_API_KEY` is stripped unless `--keep-api-key`. `--overrides` defaults to `<config dir>/settings.json` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) and is only read. A missing client binary, manifest, overrides file or cases file exits 3; a failed check or an errored run exits 1.
 
 **codex adapter.** Each arm is its own `CODEX_HOME`. It holds a symlinked `auth.json` (credentials are never copied), the live `config.toml` with every `[mcp_servers...]` table removed, `AGENTS.md` (the live `AGENTS.override.md`, plus the paragraph in `index`), and `skills/` symlinks for the visible set. codex also scans `~/.agents/skills`, which sits outside `CODEX_HOME`, so hidden skills are also turned off with `[[skills.config]] name = "<n>" enabled = false`. codex leaves a skill out of its catalog when that skill's `agents/openai.yaml` sets `policy.allow_implicit_invocation: false`, and those skills stay out of every arm. Front-matter `disable-model-invocation` is ignored by codex. `build`/`check` render each arm with `codex debug prompt-input` (free) and print PASS/FAIL per arm: the catalog equals the plan, `AGENTS.md` is loaded, and the paragraph is present exactly once in `index` and absent elsewhere.
 

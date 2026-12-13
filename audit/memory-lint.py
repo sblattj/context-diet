@@ -5,7 +5,7 @@ Everything in these files is loaded at every session start, so dangling
 pointers and rules repeated across files are a silent, recurring token cost.
 
 Inputs: with no arguments, the global CLAUDE.md under the Claude config dir.
---project DIR adds that project's CLAUDE.md and .claude/CLAUDE.md. Explicit
+--with-project-md DIR (old name --project) adds that project's CLAUDE.md and .claude/CLAUDE.md. Explicit
 paths replace the defaults. Lines starting with `@` import another file
 (followed recursively; `~` and paths relative to the importing file resolve).
 
@@ -15,7 +15,8 @@ Rules: ML001 error   @ import target does not exist
        ML004 warning same instruction (normalized) in more than one place
        ML005 info    file over 60 lines with no pointer out (no import, no
                      reference to a skill or another file)
-Code fences are ignored. Exit status: 1 if any ML001, 2 usage error, else 0.
+Code fences are ignored. Exit status: 0 clean, 1 if any ML001, 2 usage error, 3 a named file
+or every default instruction file is missing.
 """
 import argparse
 import json
@@ -25,6 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import ccpaths  # noqa: E402
+import cli  # noqa: E402
 
 MIN_DUP_CHARS = 40
 LONG_FILE_LINES = 60
@@ -195,24 +197,27 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=doc[0], epilog="\n\n".join(doc[1:]),
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="instruction files to lint (default: the global CLAUDE.md)")
-    ap.add_argument("--project", metavar="DIR", help="also lint DIR/CLAUDE.md and DIR/.claude/CLAUDE.md")
-    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--with-project-md", dest="with_project_md", metavar="DIR",
+                    help="also lint DIR/CLAUDE.md and DIR/.claude/CLAUDE.md")
+    cli.deprecated(ap, "--project", "--with-project-md", "with_project_md", metavar="DIR")
+    cli.add_common(ap)
     a = ap.parse_args(argv)
     if a.paths:
         missing = [p for p in a.paths if not os.path.isfile(os.path.expanduser(p))]
         if missing:
             print("not a file: %s" % ", ".join(missing), file=sys.stderr)
-            return 2
+            return cli.EXIT_ENV
         roots = [os.path.expanduser(p) for p in a.paths]
     else:
-        roots = default_roots(a.project)
+        roots = default_roots(a.with_project_md)
     if not roots:
         print("no instruction files found (looked under %s)" % ccpaths.config_dir(), file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
     findings, files = lint(roots)
     errors = sum(1 for f in findings if f["severity"] == "error")
     if a.json:
-        print(json.dumps({"files": files, "findings": findings, "errors": errors}, indent=2))
+        print(json.dumps({"command": "lint memory", "files": files, "findings": findings,
+                          "errors": errors}, indent=2))
     else:
         for f in findings:
             print("%s:%d: %s %s: %s\n  fix: %s" % (f["file"], f["line"], f["rule"],
@@ -222,4 +227,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

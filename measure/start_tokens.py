@@ -6,7 +6,12 @@ settled = same sum for the first request sent after the skill listing was logged
           agents only on a later request, so its start reads low and settled is the number to compare.
           It is empty if no listing shows up in the first 5 requests (skills off, or an older CLI).
 Blocks ~= chars of the text sent / 4, up to the settled request (bookkeeping fields in the log are not counted).
-Usage: start_tokens.py [FILE.jsonl ...] [--dir PROJECT_DIR | --project PATH | --all-projects] [--last N] [--all-entrypoints] [--json]
+Usage: start_tokens.py [FILE.jsonl ...] [--dir PROJECT_DIR | --project PATH | --all-projects] [--last N] [--since DAYS]
+                       [--all-entrypoints] [--config-dir DIR] [--now ISO] [--json] [--quiet]
+--since DAYS keeps sessions that STARTED within DAYS of --now (default: now); alone it shows every one of them,
+with --last it caps them at the newest N. --include-headless is the old name of --all-entrypoints.
+--json prints a list of rows (each has a `started` UTC timestamp).
+Exit: 0 ok, 2 usage, 3 no session directory for the scope (or --dir missing).
 Rows are keyed by session START time (file mtime moves when a session is resumed).
 Default: newest 5 fresh interactive (entrypoint=cli) sessions of the CURRENT project
 ($CLAUDE_CONFIG_DIR or ~/.claude, then projects/<slug of cwd>). Resumed/compacted sessions
@@ -15,6 +20,7 @@ Explicit FILEs are always shown as-is."""
 import json,sys,os,glob,argparse,datetime,statistics
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),'lib'))
 import ccpaths  # noqa: E402
+import cli  # noqa: E402
 BLOCKS=['skill_listing','instructions','mcp_instructions_delta','deferred_tools_delta','agent_listing_delta','output_style_instructions','prompt_snapshot']
 SETTLE_MAX=5  # requests to look at before giving up on a skill listing
 # The log keeps names, digests and flags beside the text that goes to the model: count only the text.
@@ -54,7 +60,8 @@ def parse(p):
     except OSError: return None
     if start is None: return None
     when=datetime.datetime.fromisoformat(ts.replace('Z','+00:00')) if ts else datetime.datetime.fromtimestamp(os.path.getmtime(p))
-    return dict(file=p,when=when.astimezone().strftime('%m-%d %H:%M'),entrypoint=ep,model=model,start=start,settled=settled,resumed=resumed,
+    if when.tzinfo is None: when=when.astimezone()
+    return dict(file=p,started=when.astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),when=when.astimezone().strftime('%m-%d %H:%M'),entrypoint=ep,model=model,start=start,settled=settled,resumed=resumed,
                 blocks={k:round(v/4) for k,v in (att if settled else first_blocks).items()},prompt=prompt.replace('\n',' '))
 def keep(r,all_entrypoints=False):
     """Discovery filter: fresh interactive sessions only (what the medians are over)."""
@@ -64,18 +71,23 @@ def discover(a):
     d=ccpaths.scoped_dir(a.project,a.all_projects)
     return sorted(glob.glob(os.path.join(d,'*/*.jsonl' if a.all_projects else '*.jsonl')),key=os.path.getmtime,reverse=True)
 def main(argv=None):
-    ap=argparse.ArgumentParser(description=__doc__.splitlines()[0]);ap.add_argument('files',nargs='*');ap.add_argument('--dir',help='one project session dir (overrides --project)');ap.add_argument('--last',type=int,default=5)
-    ccpaths.add_scope_args(ap)
-    ap.add_argument('--all-entrypoints',action='store_true',help='include -p/sdk sessions (they undercount by ~21k)');ap.add_argument('--json',action='store_true');a=ap.parse_args(argv)
-    try: files=a.files or discover(a)
-    except ccpaths.ScopeError as e: print(e,file=sys.stderr);return 2
+    ap=argparse.ArgumentParser(description=__doc__.splitlines()[0]);ap.add_argument('files',nargs='*');ap.add_argument('--dir',help='one project session dir (overrides --project)')
+    cli.add_window_args(ap,last=None,since=None,last_help='newest N sessions (default 5; no cap when --since is given)',since_help='only sessions that started within the last DAYS days of --now')
+    ccpaths.add_scope_args(ap);cli.add_entrypoint_args(ap);cli.add_common(ap);a=ap.parse_args(argv)
+    last=a.last if a.last is not None else (None if a.since is not None else 5)
+    cutoff=(a.now or datetime.datetime.now(datetime.timezone.utc))-datetime.timedelta(days=a.since) if a.since is not None else None
+    try:
+        if a.dir and not a.files and not os.path.isdir(os.path.expanduser(a.dir)): raise ccpaths.ScopeError('no such session directory: %s'%a.dir)
+        files=a.files or discover(a)
+    except ccpaths.ScopeError as e: print(e,file=sys.stderr);return cli.EXIT_ENV
     out=[]
     for f in files:
         r=parse(f)
         if not r or (not a.files and not keep(r,a.all_entrypoints)): continue
+        if cutoff and not a.files and datetime.datetime.fromisoformat(r['started'].replace('Z','+00:00'))<cutoff: continue
         out.append(r)
-        if not a.files and len(out)>=a.last*3: break
-    out=sorted(out,key=lambda r:r['when'],reverse=True)[:len(out) if a.files else a.last]
+        if not a.files and last is not None and len(out)>=last*3: break
+    out=sorted(out,key=lambda r:r['started'],reverse=True)[:len(out) if a.files or last is None else last]
     if a.json: print(json.dumps(out,indent=1));return 0
     short={'skill_listing':'skills','instructions':'CLAUDE.md','mcp_instructions_delta':'mcp','deferred_tools_delta':'deferred','agent_listing_delta':'agents','output_style_instructions':'style','prompt_snapshot':'snapshot'}
     print('| When | Entry | Start | Settled | '+' | '.join(short[b] for b in BLOCKS)+' | First prompt |');print('|---'*(len(BLOCKS)+5)+'|')

@@ -259,7 +259,7 @@ class EndToEnd(unittest.TestCase):
         self.root = os.path.join(t, "arms")
         self.common = ["--client", "codex", "--arms-root", self.root, "--overrides", self.settings,
                        "--live-home", self.live, "--codex-bin", self.codex, "--bun-bin", self.bun,
-                       "--ach-ts", "/fake/ach.ts", "--skill-roots", self.skills, self.extra]
+                       "--ach-ts", "/fake/ach.ts", "--skill-roots", self.skills, self.extra, "--model", "test-model"]
 
     def tearDown(self):
         os.environ.clear()
@@ -409,7 +409,7 @@ class AgyEndToEnd(unittest.TestCase):
         self.root = os.path.join(t, "arms")
         self.common = ["--client", "agy", "--arms-root", self.root, "--overrides", self.settings,
                        "--live-home", self.live, "--agy-bin", self.agy, "--keychains", self.keychains,
-                       "--skill-roots", os.path.join(self.live, "config", "skills"), os.path.join(t, "no-agents")]
+                       "--skill-roots", os.path.join(self.live, "config", "skills"), os.path.join(t, "no-agents"), "--model", "test-model"]
 
     def tearDown(self):
         os.environ.clear()

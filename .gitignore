@@ -3,3 +3,7 @@ __pycache__/
 work/
 *.log
 .DS_Store
+build/
+*.egg-info/
+dist/
+uv.lock

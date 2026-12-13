@@ -52,6 +52,7 @@ import threading
 import time
 
 import _claude
+import cli  # noqa: E402  (_claude put lib/ on sys.path)
 
 DEFAULT_TOOLS = ["Skill", "Read", "Grep", "Glob"]
 
@@ -300,21 +301,24 @@ def run_one(case, arm, arm_path, rep, opts, arm_idx=0):
 
 
 def main(argv=None):
+    return cli.run(_main, argv)
+
+
+def _main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cases", required=True, help="kept cases .jsonl (from filter.py)")
     ap.add_argument("--arms", required=True, nargs="+", help="arm .json files, or a make_arms.py output dir (order.txt gives order); first = baseline")
     ap.add_argument("--out", required=True, help="append-only results.jsonl")
     ap.add_argument("--reps", type=int, default=2)
-    ap.add_argument("--model", required=True, type=_claude.model_arg, help="model id for the runs (required)")
+    cli.add_model_args(ap, deadline=180)
+    cli.add_common(ap, json_flag=False)
     ap.add_argument("--max-turns", type=int, default=2)
     ap.add_argument("--tools", nargs="+", default=DEFAULT_TOOLS)
-    ap.add_argument("--deadline", type=float, default=180, help="per-call wall-clock seconds")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0, help="only the first N cases")
     ap.add_argument("--cwd", default=None, help="working dir for the runs (default: fresh empty temp dir)")
     ap.add_argument("--progress", default=None)
     ap.add_argument("--keep-errors", action="store_true", help="treat errored keys as done")
-    ap.add_argument("--keep-api-key", action="store_true")
     ap.add_argument("--claude-bin", default="claude")
     a = ap.parse_args(argv)
 
@@ -334,13 +338,23 @@ def main(argv=None):
     cases = _claude.read_jsonl(a.cases)
     if a.limit:
         cases = cases[:a.limit]
-    a.cwd = a.cwd or tempfile.mkdtemp(prefix="ctxdiet-ab-")
+    if not a.dry_run:
+        _claude.require_bin(a.claude_bin)
     done = done_keys(a.out, a.keep_errors)
     todo = [(c, arm, path, rep, a, idx) for rep in range(a.reps) for c in cases
             for idx, (arm, path) in enumerate(arms)
             if "%s|%s|%d" % (arm, c["id"], rep) not in done]
+    if a.dry_run:
+        calls = [t for t in todo if not is_excluded(t[0], t[2])]
+        first = None
+        if calls:
+            c, _arm, path, _rep, _o, _i = calls[0]
+            first = build_args(c["prompt"], path, a.model, a.max_turns, a.tools, load_meta(path).get("claude_args"))
+        _claude.print_plan(len(calls), a.claude_bin, first)
+        return 0
+    a.cwd = a.cwd or tempfile.mkdtemp(prefix="ctxdiet-ab-")
     prog_path = a.progress or a.out + ".progress"
-    print("%d runs to do (%d already done)" % (len(todo), len(done)), file=sys.stderr)
+    cli.note("%d runs to do (%d already done)" % (len(todo), len(done)))
     lock, n_done, n_err = threading.Lock(), 0, 0
 
     def work(item):
@@ -355,11 +369,11 @@ def main(argv=None):
                                                  rec["skills"], " ERROR" if rec.get("error") else "")
             with open(prog_path, "a", encoding="utf-8") as pf:
                 pf.write(line + "\n")
-            print(line, file=sys.stderr)
+            cli.note(line)
 
     with cf.ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
         list(ex.map(work, todo))
-    print("done: %d runs, %d errors -> %s" % (n_done, n_err, a.out), file=sys.stderr)
+    cli.note("done: %d runs, %d errors -> %s" % (n_done, n_err, a.out))
     return 1 if n_err else 0
 
 

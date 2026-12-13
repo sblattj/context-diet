@@ -161,7 +161,7 @@ class LiveTests(unittest.TestCase):
         os.environ["PATH"] = self.out  # no kiro-cli here
         r = kf.live_probe(self.ws, "q")
         self.assertIn("skipped", r)
-        self.assertEqual(kf.main([self.ws, "--live", "--prompt", "q"]), 0)
+        self.assertEqual(kf.main([self.ws, "--live", "--prompt", "q", "--model", "m-1"]), 3)
 
     def test_cli_static(self):
         self.assertEqual(kf.main([self.ws, "--home", self.out, "--json"]), 0)

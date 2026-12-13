@@ -3,7 +3,7 @@
 
 Reads the payload on stdin (a single result object, or the event array that
 recent Claude Code versions print) and writes one JSON line on stdout.
-Used by ablate.sh; importable for tests.
+Used by ablate.sh; importable for tests. Exit 2 on bad arguments.
 """
 import argparse
 import json
@@ -54,6 +54,7 @@ def main(argv=None):
     ap.add_argument("--rep", type=int, default=1)
     ap.add_argument("--expect", help="substring the reply must contain (adds a pass field)")
     ap.add_argument("--wall-ms", type=int)
+    ap.add_argument("--quiet", action="store_true", help="accepted for uniformity (this helper prints no notes)")
     a = ap.parse_args(argv)
     try:
         payload = json.load(sys.stdin)

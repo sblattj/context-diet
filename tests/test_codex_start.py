@@ -350,9 +350,9 @@ class CliTests(Base):
         rc, out, _ = self.run_main("--codex-home", self.home, "--cwd", other)
         self.assertIn("AGENTS chain on disk for %s" % other, out)
 
-    def test_missing_home_exits_2(self):
+    def test_missing_home_exits_3(self):
         rc, _, err = self.run_main("--codex-home", os.path.join(self.tmp, "nope"))
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         self.assertIn("no rollouts", err)
 
     def test_reads_codex_home_env(self):

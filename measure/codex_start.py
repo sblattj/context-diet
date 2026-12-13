@@ -31,19 +31,25 @@ AGENTS chain  : CODEX_HOME/AGENTS.override.md or AGENTS.md, then from the projec
                 Codex's project_doc_fallback_filenames and project_doc_max_bytes settings are not read.
 A subagent's start includes its task prompt from the parent; an older CLI's built-in multi-agent role
 prompt counts as developer_instructions.
-Usage: codex_start.py [ROLLOUT.jsonl ...] [--codex-home DIR] [--last N] [--client C] [--model M]
-                      [--include-subagents] [--skills N] [--min-delta N] [--cwd DIR] [--json]
+Usage: codex_start.py [ROLLOUT.jsonl ...] [--config-dir DIR] [--last N] [--since DAYS] [--client C] [--model M]
+                      [--include-subagents] [--skills N] [--min-delta N] [--cwd DIR] [--now ISO] [--json] [--quiet]
 Default: the newest 5 non-subagent rollouts under $CODEX_HOME (else ~/.codex)/sessions.
-Explicit files are shown as-is, with no filter."""
+--config-dir DIR is the Codex home (it sets CODEX_HOME); --codex-home is the old name.
+--since DAYS keeps rollouts that started within DAYS of --now (default: now); alone it has no cap,
+with --last it caps at the newest N. Explicit files are shown as-is, with no filter.
+--json prints one object: command, codex_home, sessions, differences, agents_chain.
+Exit: 0 ok, 2 usage, 3 no usable rollouts (missing CODEX_HOME, nothing in the window, none logged)."""
 import argparse
 import glob
 import json
 import os
+import datetime
 import re
 import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import cli  # noqa: E402
 from tokens import est_tokens  # noqa: E402
 
 TAG_EXACT = re.compile(r"^<([A-Za-z_]\w*(?: [A-Za-z_]\w*)?)>")
@@ -369,6 +375,17 @@ def discover(home):
     return sorted(files, key=os.path.basename, reverse=True)
 
 
+def started_since(r, cutoff):
+    """True when the rollout's session_meta timestamp is at or after cutoff (unparseable: False)."""
+    try:
+        t = datetime.datetime.fromisoformat((r["when"] or "").replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=datetime.timezone.utc)
+    return t >= cutoff
+
+
 def public(r):
     return {k: v for k, v in r.items() if not k.startswith("_")}
 
@@ -451,17 +468,21 @@ def _render_diffs(diffs):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("files", nargs="*", help="rollout files (default: discover under CODEX_HOME)")
-    ap.add_argument("--codex-home", help="default $CODEX_HOME, else ~/.codex")
-    ap.add_argument("--last", type=int, default=5)
+    cli.add_window_args(ap, last=None, since=None, last_help="newest N rollouts (default 5; no cap when --since is given)",
+                        since_help="only rollouts that started within the last DAYS days of --now")
     ap.add_argument("--client", help="tui, exec, ide or subagent")
     ap.add_argument("--model")
     ap.add_argument("--include-subagents", action="store_true")
     ap.add_argument("--skills", type=int, default=10, help="biggest N skills to list")
     ap.add_argument("--min-delta", type=int, default=200, help="smallest median difference to flag")
     ap.add_argument("--cwd", help="cwd for the on-disk AGENTS chain (default: the newest session's)")
-    ap.add_argument("--json", action="store_true")
+    cli.add_common(ap, config_env="CODEX_HOME", config_help="the Codex home (default: $CODEX_HOME, else ~/.codex)")
+    cli.deprecated(ap, "--codex-home", "--config-dir", "config_dir", metavar="DIR")
     a = ap.parse_args(argv)
-    home = os.path.expanduser(a.codex_home) if a.codex_home else codex_home()
+    home = os.path.expanduser(a.config_dir) if a.config_dir else codex_home()
+    last = a.last if a.last is not None else (None if a.since is not None else 5)
+    cutoff = ((a.now or datetime.datetime.now(datetime.timezone.utc)) - datetime.timedelta(days=a.since)
+              if a.since is not None else None)
     rows = []
     if a.files:
         rows = [r for r in (parse_rollout(f) for f in a.files) if r]
@@ -472,18 +493,20 @@ def main(argv=None):
                 continue
             if (a.client and r["client"] != a.client) or (a.model and r["model"] != a.model):
                 continue
+            if cutoff and not started_since(r, cutoff):
+                continue
             rows.append(r)
-            if len(rows) >= a.last:
+            if last is not None and len(rows) >= last:
                 break
     if not rows:
         print("no rollouts with a usable token_count found (none logged, or input_tokens 0) (%s)" % (", ".join(a.files) if a.files else os.path.join(home, "sessions")),
               file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
     diffs = differences(rows, a.min_delta)
     cwd = a.cwd or rows[0]["cwd"]
     chain = match_chain(agents_chain(home, cwd), rows[0]["_agents_text"]) if cwd and os.path.isdir(cwd) else None
     if a.json:
-        print(json.dumps({"codex_home": home, "sessions": [public(r) for r in rows], "differences": diffs,
+        print(json.dumps({"command": "measure codex", "codex_home": home, "sessions": [public(r) for r in rows], "differences": diffs,
                           "agents_chain": [public(c) for c in chain] if chain is not None else None,
                           "agents_chain_note": None if chain is not None else
                           "skipped: the session cwd %s no longer exists (pass --cwd DIR)" % cwd}, indent=1))

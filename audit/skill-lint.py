@@ -8,7 +8,9 @@ triggers` section in the skill body, which loads only when the skill fires.
 With --settings, skills whose skillOverrides state is not "on" (name-only,
 user-invocable-only, off) are skipped: their description is never loaded.
 
-Exit status: 0 clean, 1 violations found, 2 usage error.
+--json prints {command, cap, findings: [{path, name, chars, ...}], checked, skipped}.
+
+Exit status: 0 clean, 1 over the cap, 2 usage error, 3 no SKILL.md files found.
 """
 import argparse
 import glob
@@ -16,7 +18,10 @@ import json
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
+import cli  # noqa: E402
 import skill_meta  # noqa: E402
 
 DEFAULT_CAP = 600
@@ -74,13 +79,22 @@ def main(argv=None):
                     help="max description+when_to_use chars (default %d)" % DEFAULT_CAP)
     ap.add_argument("--settings", metavar="SETTINGS_JSON",
                     help="skip skills this file's skillOverrides doesn't fully list (e.g. ~/.claude/settings.json)")
+    cli.add_common(ap)
     a = ap.parse_args(argv)
-    overrides = load_overrides(a.settings) if a.settings else {}
+    try:
+        overrides = load_overrides(a.settings) if a.settings else {}
+    except OSError as e:
+        print("cannot read --settings %s: %s" % (a.settings, e), file=sys.stderr)
+        return cli.EXIT_ENV
+    except ValueError as e:
+        print("--settings %s is not valid JSON: %s" % (a.settings, e), file=sys.stderr)
+        return cli.EXIT_USAGE
     files = collect(a.paths)
     if not files:
         print("no SKILL.md files found", file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
     bad = skipped = 0
+    found = []
     for f in files:
         if overrides:
             sk = skill_meta.read_skill(f)
@@ -91,6 +105,12 @@ def main(argv=None):
         if v is None:
             continue
         bad += 1
+        sk = skill_meta.read_skill(f)
+        v["name"] = skill_name(f, sk and sk["meta"])
+        v["chars"] = v["length"]
+        found.append(v)
+        if a.json:
+            continue
         if v["problem"] == "unreadable":
             print("%s: unreadable" % f)
             continue
@@ -100,10 +120,14 @@ def main(argv=None):
             print("  suggestion: shorten the description; extra trigger phrases can go in the existing '## More triggers' section")
         else:
             print("  suggestion: keep the first sentence(s) in the description and move the extra trigger phrases to a '## More triggers' section in the body")
+    if a.json:
+        cli.print_json({"command": "lint skills", "cap": a.cap, "findings": found,
+                        "checked": len(files) - skipped, "skipped": skipped})
+        return cli.EXIT_FINDINGS if bad else cli.EXIT_OK
     print("%d skill(s) checked, %d over the cap" % (len(files) - skipped, bad)
           + (", %d skipped (not fully listed in %s)" % (skipped, a.settings) if skipped else ""))
     return 1 if bad else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

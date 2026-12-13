@@ -4,12 +4,20 @@ Billing note: `claude -p` bills the API when ANTHROPIC_API_KEY is set. To use a
 subscription login, unset it. By default we strip it from the child env
 (disable with strip_api_key=False).
 """
-import argparse
 import json
 import os
+import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+
+# lib/ sits next to ab/ (installed wheel: same layout). suite.py re-runs from a private snapshot dir,
+# so it names the real kit dir in CTXDIET_SUITE_KIT.
+_KIT = os.environ.get("CTXDIET_SUITE_KIT") or os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(_KIT), "lib"))
+import cli  # noqa: E402
 
 MAX_CAPTURE_BYTES = 8 * 1024 * 1024  # hard bound on captured stdout
 
@@ -18,21 +26,22 @@ class ClaudeError(RuntimeError):
     pass
 
 
-BARE_ALIASES = ("haiku",)
+BARE_ALIASES = cli.BARE_ALIASES
+# --model type: required by every script that calls a model, no implicit default, bare "haiku" refused.
+model_arg = cli.model_arg
 
 
-def model_arg(value):
-    """argparse type for --model: required by every script that calls a model, no implicit default.
+def require_bin(claude_bin):
+    """Exit 3 (EnvError) up front when the claude binary cannot be found. Not called under --dry-run."""
+    if not shutil.which(claude_bin):
+        raise cli.EnvError("claude binary not found: %s (install Claude Code or pass --claude-bin)" % claude_bin)
 
-    The bare alias "haiku" is rejected (it silently tracks whatever the CLI maps it to);
-    name an explicit model id. Any other value is passed through to `claude --model`."""
-    v = (value or "").strip()
-    if not v:
-        raise argparse.ArgumentTypeError("--model must not be empty; name an explicit model id")
-    if v.lower() in BARE_ALIASES:
-        raise argparse.ArgumentTypeError(
-            'the bare alias "%s" is not accepted; pass an explicit model id instead' % v)
-    return v
+
+def print_plan(count, claude_bin, args):
+    """--dry-run report on stdout: the planned call count and the first claude command line."""
+    print("dry-run: planned model calls = %d" % count)
+    if args is not None:
+        print("first call: %s" % " ".join(shlex.quote(x) for x in [claude_bin] + list(args)))
 
 
 def child_env(strip_api_key=True, extra=None):

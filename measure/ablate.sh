@@ -13,6 +13,11 @@ PROMPT="Reply with exactly: OK"
 MAX_TURNS=""
 MODEL=""
 VARIANTS=""
+DEADLINE=""
+KEEP_KEY="${ABLATE_KEEP_API_KEY:-0}"
+DRY=0
+QUIET=0
+CFG=""
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 
 usage() {
@@ -33,6 +38,13 @@ Options:
   -e, --expect STR      mark a run pass/fail by whether the reply contains STR
   -m, --model ID        required: explicit model id passed as --model ID
                         (the bare alias "haiku" is rejected)
+      --deadline SECS   hard wall-clock limit per claude run; a run past it is
+                        killed and its row is marked is_error
+      --keep-api-key    keep ANTHROPIC_API_KEY in the claude child (default: unset it)
+      --dry-run         print each planned claude command line, write nothing, exit 0
+                        (claude is not needed)
+      --config-dir DIR  run claude with CLAUDE_CONFIG_DIR=DIR
+      --quiet           no progress lines on stderr
       --max-turns N     pass --max-turns N
       --list            print the known variants and exit
   -h, --help            this help
@@ -52,8 +64,11 @@ Variants:
   floor             six tools, no MCP, no instructions files
 
 Environment: CLAUDE_BIN overrides the claude executable. If ANTHROPIC_API_KEY
-is set it is unset for the run so the subscription is used; set
-ABLATE_KEEP_API_KEY=1 to keep it.
+is set it is unset for the run so the subscription is used; pass --keep-api-key
+(or set ABLATE_KEEP_API_KEY=1) to keep it.
+
+Exit: 0 ok, 2 usage, 3 environment (no claude or python3, unreadable prompts
+file, cannot create a temp or output dir).
 USAGE
 }
 
@@ -72,6 +87,11 @@ while [ $# -gt 0 ]; do
     -e|--expect) EXPECT="${2:-}"; shift 2 ;;
     -m|--model) MODEL="${2:-}"; shift 2 ;;
     --max-turns) MAX_TURNS="${2:-}"; shift 2 ;;
+    --deadline) DEADLINE="${2:-}"; shift 2 ;;
+    --keep-api-key) KEEP_KEY=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    --config-dir) CFG="${2:-}"; shift 2 ;;
+    --quiet) QUIET=1; shift ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -82,8 +102,15 @@ case "$MODEL" in
 esac
 case "$REPS" in ''|*[!0-9]*) echo "--reps must be a positive integer" >&2; exit 2 ;; esac
 [ "$REPS" -ge 1 ] || { echo "--reps must be >= 1" >&2; exit 2; }
-command -v "$CLAUDE_BIN" >/dev/null 2>&1 || { echo "claude executable not found: $CLAUDE_BIN" >&2; exit 2; }
-command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 2; }
+if [ -n "$DEADLINE" ]; then
+  case "$DEADLINE" in *[!0-9.]*|*.*.*|.|'') echo "--deadline must be a positive number of seconds, got: $DEADLINE" >&2; exit 2 ;; esac
+  awk -v d="$DEADLINE" 'BEGIN { exit !(d + 0 > 0) }' || { echo "--deadline must be a positive number of seconds, got: $DEADLINE" >&2; exit 2; }
+fi
+if [ -n "$CFG" ]; then
+  case "$CFG" in "~"/*) CFG="$HOME/${CFG#"~/"}" ;; esac
+  export CLAUDE_CONFIG_DIR="$CFG"
+fi
+say() { [ "$QUIET" = 1 ] || echo "$1" >&2; }
 
 EMPTY_MCP='{"mcpServers":{}}'
 SIX_TOOLS="Bash Read Edit Write Grep Glob"
@@ -112,49 +139,104 @@ for v in $VARIANTS; do
 done
 IFS=$OLDIFS
 
-# Collect prompts into numbered temp files (bash 3.2: no mapfile).
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/ablate.XXXXXX") || exit 1
-trap 'rm -rf "$WORK"' EXIT
-NPROMPTS=0
+if [ "$DRY" != 1 ]; then
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || { echo "claude executable not found: $CLAUDE_BIN" >&2; exit 3; }
+  command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 3; }
+fi
+
+# Collect prompts into an array (bash 3.2: no mapfile).
+PROMPTS=()
 if [ -n "$PROMPTS_FILE" ]; then
-  [ -r "$PROMPTS_FILE" ] || { echo "cannot read $PROMPTS_FILE" >&2; exit 2; }
+  [ -r "$PROMPTS_FILE" ] || { echo "cannot read $PROMPTS_FILE" >&2; exit 3; }
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] && continue
-    printf '%s' "$line" > "$WORK/prompt.$NPROMPTS"
-    NPROMPTS=$((NPROMPTS + 1))
+    PROMPTS[${#PROMPTS[@]}]="$line"
   done < "$PROMPTS_FILE"
 else
-  printf '%s' "$PROMPT" > "$WORK/prompt.0"
-  NPROMPTS=1
+  PROMPTS[0]="$PROMPT"
 fi
+NPROMPTS=${#PROMPTS[@]}
 [ "$NPROMPTS" -ge 1 ] || { echo "no prompts" >&2; exit 2; }
 
-mkdir -p "$OUT" || exit 1
 now_ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
+
+# claude_cmd VARIANT PROMPT_INDEX: build CMD (env words, then claude and its arguments).
+claude_cmd() {
+  variant_config "$1"
+  extra=(--model "$MODEL")
+  [ -n "$MAX_TURNS" ] && extra=(${extra[@]+"${extra[@]}"} --max-turns "$MAX_TURNS")
+  envp=()
+  [ "$KEEP_KEY" = "1" ] || envp=(-u ANTHROPIC_API_KEY)
+  CMD=(env ${envp[@]+"${envp[@]}"} ${VENV[@]+"${VENV[@]}"} "$CLAUDE_BIN" -p "${PROMPTS[$2]}" \
+       --output-format json ${ARGS[@]+"${ARGS[@]}"} ${extra[@]+"${extra[@]}"})
+}
+
+if [ "$DRY" = 1 ]; then
+  OLDIFS=$IFS; IFS=,
+  for v in $VARIANTS; do
+    IFS=$OLDIFS
+    p=0
+    while [ "$p" -lt "$NPROMPTS" ]; do
+      claude_cmd "$v" "$p"
+      r=1
+      while [ "$r" -le "$REPS" ]; do
+        printf '%s prompt=%s rep=%s:' "$v" "$p" "$r"
+        [ -n "$CFG" ] && printf ' CLAUDE_CONFIG_DIR=%q' "$CFG"
+        printf ' %q' "${CMD[@]}"
+        printf '\n'
+        r=$((r + 1))
+      done
+      p=$((p + 1))
+    done
+    IFS=,
+  done
+  IFS=$OLDIFS
+  exit 0
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ablate.XXXXXX") || { echo "cannot create a temp dir under ${TMPDIR:-/tmp}" >&2; exit 3; }
+trap 'rm -rf "${WORK:?}"' EXIT
+mkdir -p "$OUT" || { echo "cannot create $OUT" >&2; exit 3; }
+
+# run_claude: run CMD with stdout in raw.json and stderr in err.txt; with --deadline, kill it
+# when SECS pass (a background watcher, no GNU timeout needed). Sets rc.
+run_claude() {
+  rm -f "$WORK/deadline.hit"
+  "${CMD[@]}" > "$WORK/raw.json" 2> "$WORK/err.txt" &
+  local pid=$! watcher=""
+  if [ -n "$DEADLINE" ]; then
+    ( exec >/dev/null 2>&1; sleep "$DEADLINE"; : > "$WORK/deadline.hit"
+      pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null ) &
+    watcher=$!
+  fi
+  wait "$pid"; rc=$?
+  if [ -n "$watcher" ]; then
+    kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
+    pkill -P "$watcher" 2>/dev/null
+  fi
+  if [ -e "$WORK/deadline.hit" ]; then
+    echo "deadline ${DEADLINE}s hit: killed the claude run" >&2
+    : > "$WORK/raw.json"
+  fi
+  return 0
+}
 
 OLDIFS=$IFS; IFS=,
 for v in $VARIANTS; do
   IFS=$OLDIFS
   : > "$OUT/$v.jsonl"
-  variant_config "$v"
   p=0
   while [ "$p" -lt "$NPROMPTS" ]; do
     r=1
     while [ "$r" -le "$REPS" ]; do
-      extra=(--model "$MODEL")
-      [ -n "$MAX_TURNS" ] && extra=(${extra[@]+"${extra[@]}"} --max-turns "$MAX_TURNS")
-      envp=()
-      [ "${ABLATE_KEEP_API_KEY:-0}" = "1" ] || envp=(-u ANTHROPIC_API_KEY)
+      claude_cmd "$v" "$p"
       t0=$(now_ms)
-      env ${envp[@]+"${envp[@]}"} ${VENV[@]+"${VENV[@]}"} "$CLAUDE_BIN" -p "$(cat "$WORK/prompt.$p")" \
-        --output-format json ${ARGS[@]+"${ARGS[@]}"} ${extra[@]+"${extra[@]}"} \
-        > "$WORK/raw.json" 2> "$WORK/err.txt"
-      rc=$?
+      run_claude
       t1=$(now_ms)
       rowargs=(--variant "$v" --prompt "$p" --rep "$r" --wall-ms $((t1 - t0)))
       [ -n "$EXPECT" ] && rowargs=("${rowargs[@]}" --expect "$EXPECT")
       python3 "$HERE/ablate_row.py" "${rowargs[@]}" < "$WORK/raw.json" >> "$OUT/$v.jsonl"
-      echo "$v prompt=$p rep=$r rc=$rc" >&2
+      say "$v prompt=$p rep=$r rc=$rc"
       r=$((r + 1))
     done
     p=$((p + 1))
@@ -162,4 +244,4 @@ for v in $VARIANTS; do
   IFS=,
 done
 IFS=$OLDIFS
-echo "wrote $OUT/*.jsonl" >&2
+say "wrote $OUT/*.jsonl"

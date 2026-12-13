@@ -30,10 +30,14 @@ verdict "invalid". Also lists per-skill regressions and a per-entry (expected sk
 import argparse
 import json
 import math
+import os
 import random
 import statistics
 import sys
 from collections import defaultdict
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import cli  # noqa: E402
 
 from run import skill_matches
 
@@ -426,13 +430,19 @@ def main(argv=None):
                     help="non-inferiority margin in percentage points of recall (default 5)")
     ap.add_argument("--max-error-rate", type=float, default=DEFAULT_MAX_ERROR_RATE,
                     help="provider error rate per arm above which the verdict is invalid (default 0.05)")
-    ap.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    cli.add_common(ap)
     a = ap.parse_args(argv)
-    rep = build_report(load(a.results), a.baseline, a.synthetic, seed=a.seed, controls=a.control,
+    try:
+        recs = load(a.results)
+    except OSError as e:
+        raise cli.EnvError("cannot read results %s: %s" % (a.results, e))
+    except ValueError as e:
+        raise cli.UsageError("results %s is not JSON lines: %s" % (a.results, e))
+    rep = build_report(recs, a.baseline, a.synthetic, seed=a.seed, controls=a.control,
                        aggregate=a.aggregate, margin_pp=a.margin_pp, max_error_rate=a.max_error_rate)
-    print(json.dumps(rep, indent=2) if a.json else render(rep))
+    print(json.dumps(dict({"command": "ab report"}, **rep), indent=2) if a.json else render(rep))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

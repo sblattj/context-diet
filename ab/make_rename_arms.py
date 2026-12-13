@@ -39,6 +39,8 @@ Example:
   make_rename_arms.py --skills-dir ~/.claude/skills --base arms/before.json \\
       --rename renames.json --name renamed --out arms [--prefix use-this-skill-when-]
 renames.json: {"old-name": "new-name", ...}. Names: lowercase, digits, hyphens, max 64.
+Exit: 0 ok, 2 bad flags or bad input (bad names, invalid JSON, unknown skill), 3 a needed file or
+dir is missing (--skills-dir, --base, --rename, --commands-dir). The summary line is the result, on stdout.
 """
 import argparse
 import json
@@ -46,6 +48,9 @@ import os
 import re
 import shutil
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import cli  # noqa: E402
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
@@ -156,9 +161,17 @@ def main(argv=None):
     ap.add_argument("--prefix", default="", help="prepended to every new name")
     ap.add_argument("--state", default=None, choices=["on", "name-only"], help="default name-only")
     ap.add_argument("--cwd", default=None, help="run dir for this arm (default: OUT/NAME.cwd)")
+    cli.add_common(ap, json_flag=False)
     a = ap.parse_args(argv)
-    with open(a.base) as fh:
-        base = json.load(fh).get("skillOverrides", {})
+    try:
+        with open(a.base) as fh:
+            base = json.load(fh).get("skillOverrides", {})
+    except OSError as e:
+        print("make_rename_arms: cannot read --base: %s" % e, file=sys.stderr)
+        return cli.EXIT_ENV
+    except ValueError as e:
+        print("make_rename_arms: --base %s is not valid JSON: %s" % (a.base, e), file=sys.stderr)
+        return cli.EXIT_USAGE
     if a.control:
         a.name = a.name or "control"
         a.prefix = ""
@@ -172,9 +185,11 @@ def main(argv=None):
     cfiles, cfull = {}, {}
     try:
         sd = os.path.expanduser(a.skills_dir)
+        if not os.path.isdir(sd):
+            raise FileNotFoundError("--skills-dir %s is not a directory" % a.skills_dir)
         cd = os.path.expanduser(a.commands_dir) if a.commands_dir else os.path.join(os.path.dirname(sd.rstrip("/")), "commands")
         if a.commands_dir and not os.path.isdir(cd):
-            raise ValueError("--commands-dir %s is not a directory" % a.commands_dir)
+            raise FileNotFoundError("--commands-dir %s is not a directory" % a.commands_dir)
         crename = None
         if a.control:
             rename = opaque_renames(sd)
@@ -197,7 +212,8 @@ def main(argv=None):
                 back[new.split(":")[-1]] = old
     except (OSError, ValueError) as e:
         print("make_rename_arms: %s" % e, file=sys.stderr)
-        return 2
+        # a missing or unreadable file/dir is the environment; anything else is bad input
+        return cli.EXIT_ENV if isinstance(e, OSError) else cli.EXIT_USAGE
     cwd = os.path.abspath(a.cwd or os.path.join(a.out, a.name + ".cwd"))
     shutil.rmtree(os.path.join(cwd, ".claude", "skills"), ignore_errors=True)
     for new, text in files.items():
@@ -225,4 +241,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

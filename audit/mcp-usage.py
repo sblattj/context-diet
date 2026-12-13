@@ -2,7 +2,7 @@
 """Count MCP tool calls per server in local Claude Code transcripts; suggest denials.
 
 Counts assistant `tool_use` blocks whose name is `mcp__<server>__<tool>`, grouped by
-<server>, over the recency window (--window-days, default 30). A message split over
+<server>, over the recency window (--since DAYS, default 30; --window-days is a deprecated alias). A message split over
 several JSONL lines repeats its tool_use blocks; each tool_use id is counted once.
 The result is joined with the servers you have configured (config file `mcpServers`,
 the scoped project's `mcpServers`, and `.mcp.json` in the project), and printed as:
@@ -22,7 +22,9 @@ Scope is the same as skill-usage.py: by default only the CURRENT project's sessi
 (<config>/projects/<slug of cwd>, config = $CLAUDE_CONFIG_DIR or ~/.claude); --project
 PATH picks another, --all-projects reads every project. MCP use is global, so for
 pruning decisions you usually want --all-projects. Headless runs (`claude -p`, SDK) are
-skipped unless --include-headless.
+skipped unless --all-entrypoints (--include-headless is a deprecated alias).
+--json prints the table as JSON; --now ISO treats that timestamp as now. Exit codes: 0 ok,
+2 bad flags (also --json with --csv), 3 missing transcript directory or no sessions for the scope.
 
 Config file: $CLAUDE_CONFIG_DIR/.claude.json if CLAUDE_CONFIG_DIR is set, else
 ~/.claude.json (override with --config).
@@ -39,6 +41,7 @@ import sys
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import ccpaths  # noqa: E402
+import cli  # noqa: E402
 
 
 def _load_skill_usage():
@@ -181,43 +184,40 @@ def main(argv=None):
                          "or one project's session dir")
     ap.add_argument("--config", help="Claude config JSON holding mcpServers "
                                      "(default: $CLAUDE_CONFIG_DIR/.claude.json or ~/.claude.json)")
-    ap.add_argument("--window-days", type=int, default=30, help="recency window (default 30)")
-    ap.add_argument("--now", help="ISO timestamp to treat as now (for reproducible runs)")
-    ap.add_argument("--include-headless", action="store_true",
-                    help="also count `claude -p` / SDK runs (default: interactive sessions only)")
-    fmt = ap.add_mutually_exclusive_group()
-    fmt.add_argument("--json", action="store_true", help="print JSON instead of a table")
-    fmt.add_argument("--csv", action="store_true", help="print CSV instead of a table")
+    cli.add_window_args(ap, last=False, since=30, legacy_since=("--window-days",), since_type=int,
+                        since_help="recency window in days (default 30)")
+    cli.add_entrypoint_args(ap)
+    ap.add_argument("--csv", action="store_true", help="print CSV instead of a table")
+    cli.add_common(ap)
     ccpaths.add_scope_args(ap)
     a = ap.parse_args(argv)
+    if a.json and a.csv:
+        print("--json and --csv cannot be combined", file=sys.stderr)
+        return cli.EXIT_USAGE
 
     root = a.projects_dir or su.default_projects_dir()
     if not os.path.isdir(root):
         print("no such transcript directory: %s" % root, file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
     try:
         root = ccpaths.resolve_root(root, a.project, a.all_projects)
     except ccpaths.ScopeError as e:
         print(e, file=sys.stderr)
-        return 2
-    now = su.parse_ts(a.now) if a.now else dt.datetime.now(dt.timezone.utc)
-    if now is None:
-        print("bad --now", file=sys.stderr)
-        return 2
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=dt.timezone.utc)
+        return cli.EXIT_ENV
+    now = a.now or dt.datetime.now(dt.timezone.utc)
 
     stats, seen = {}, set()
     for p in su.find_transcripts(root):
-        scan_transcript(p, stats, seen, a.include_headless)
+        scan_transcript(p, stats, seen, a.all_entrypoints)
     configured = configured_servers(a.config or default_config_path(),
                                     a.project or os.getcwd(), a.all_projects)
-    rows, unmatched = build_rows(stats, configured, now, a.window_days)
+    rows, unmatched = build_rows(stats, configured, now, a.since)
     deny = deny_block(rows)
 
     if a.json:
         print(json.dumps({
-            "window_days": a.window_days,
+            "command": "audit mcp",
+            "window_days": a.since,
             "servers": [dict(zip(HEADER, r)) for r in rows],
             "unmatched_used": unmatched,
             "deniedMcpServers": [{"serverName": r[0]} for r in rows if r[4] == "deny"],
@@ -231,7 +231,7 @@ def main(argv=None):
             print("No MCP servers configured and no MCP calls found.")
         else:
             print("| Server | Calls (%dd) | Last used | Configured | Suggestion |\n"
-                  "|---|---|---|---|---|" % a.window_days)
+                  "|---|---|---|---|---|" % a.since)
             for r in rows:
                 print("| %s | %d | %s | %s | %s |" % tuple(r))
         if unmatched:
@@ -239,7 +239,7 @@ def main(argv=None):
                   % ", ".join(unmatched))
         if deny:
             print("\nConfigured, 0 calls in %d days. Paste into settings.json:\n%s"
-                  % (a.window_days, deny))
+                  % (a.since, deny))
         elif rows:
             print("\nNothing to deny.")
     return 0

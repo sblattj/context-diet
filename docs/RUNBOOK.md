@@ -57,14 +57,14 @@ Get the real start number before you change anything. Two methods, used for diff
 
 Your history already has the answer. For each main-session JSONL under `~/.claude/projects/<project>/`, take the first assistant record's usage: `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`. Keep sessions whose first prompt is short and plain. The `attachment` records before that turn show each block's size (`skill_listing`, instructions, MCP instructions, agent listing).
 
-- `measure/start_tokens.py` does this over your session logs and prints the total, per-block sizes and the median start. It also prints `Settled`: the same sum for the first request sent after the skill listing was logged. A session opened with a slash command such as `/goal` can get its skills, MCP, deferred tools and agents only on a later request, so its first request reads low (one of ours: 34k first, 56k settled). Compare `Settled` when the two differ. By default it reads only the current project's sessions (run it from the project you care about); `--project PATH` picks another, `--all-projects` reads all. Resumed or compacted sessions ("This session is being continued...") and non-`cli` entrypoints are left out of the list and the median.
-- `measure/probe-interactive.sh` opens a fresh interactive session with a one-line prompt (optionally with extra flags like `--disallowedTools X`) and reads its settled number. Use it for an exact "after" number. Its sessions run on a private tmux server, so it is safe to run inside tmux.
+- `cdiet measure claude` (`measure/start_tokens.py`) does this over your session logs and prints the total, per-block sizes and the median start. It also prints `Settled`: the same sum for the first request sent after the skill listing was logged. A session opened with a slash command such as `/goal` can get its skills, MCP, deferred tools and agents only on a later request, so its first request reads low (one of ours: 34k first, 56k settled). Compare `Settled` when the two differ. By default it reads only the current project's sessions (run it from the project you care about); `--project PATH` picks another, `--all-projects` reads all, `--since DAYS` limits by age. A project with no sessions exits 3. Resumed or compacted sessions ("This session is being continued...") and non-`cli` entrypoints are left out of the list and the median.
+- `cdiet measure tools --model MODEL_ID [TOOL ...]` opens one fresh interactive session for the baseline, then one per named tool started with `--disallowedTools TOOL`, and reads each settled number. Use it for an exact "after" number. It is a MODEL command (explicit `--model`, `--deadline`, `--keep-api-key`, `--dry-run`; run `--dry-run` first to see the planned sessions). Its sessions run on a private tmux server, so it is safe to run inside tmux. A missing `tmux`, or a session that never receives its prompt, exits 3.
 
 `/context` also works, but it reports per-category estimates.
 
 ### Codex CLI: start context from rollouts
 
-Codex writes every session to `$CODEX_HOME/sessions/**/rollout-*.jsonl`. The first `token_count` event's `last_token_usage.input_tokens` is the exact first request (cached tokens are already inside it). `measure/codex_start.py` reads it and splits the start by what the rollout logged before the model's first reply. Traps it handles for you:
+Codex writes every session to `$CODEX_HOME/sessions/**/rollout-*.jsonl`. The first `token_count` event's `last_token_usage.input_tokens` is the exact first request (cached tokens are already inside it). `cdiet measure codex` reads it and splits the start by what the rollout logged before the model's first reply. Traps it handles for you:
 
 - Cut at the first model response, not at the `token_count`: the reply and its tool output sit in between and were not in the first request.
 - `session_meta.base_instructions` is also logged as the first developer message on newer CLIs; it is sent once. `world_state` repeats AGENTS, skills and tools as a snapshot and is never counted.
@@ -72,7 +72,7 @@ Codex writes every session to `$CODEX_HOME/sessions/**/rollout-*.jsonl`. The fir
 
 ### Headless ablation: what each part costs
 
-`measure/ablate.sh -m MODEL_ID` (the model is required; name an explicit id) runs a trivial prompt with `claude -p --output-format json`, then switches off one part at a time (MCP, memory, skills, everything down to the floor). The drop is that part's cost. Results land in a JSONL you can tail.
+`cdiet measure ablate -m MODEL_ID` (the model is required; name an explicit id) runs a trivial prompt with `claude -p --output-format json`, then switches off one part at a time (MCP, memory, skills, everything down to the floor). The drop is that part's cost. Results land in a JSONL you can tail. `--dry-run` prints each planned `claude` command line and runs nothing; `--deadline SECS` kills a run that overruns and marks its row `is_error`; `ANTHROPIC_API_KEY` is unset for the run unless `--keep-api-key` (or `ABLATE_KEEP_API_KEY=1`).
 
 - MCP = base minus no-mcp
 - memory = base minus no-memory (`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`)
@@ -89,17 +89,43 @@ Noise is about +/-200 tokens run to run. Repeat any run whose delta is under 500
 
 S-T: weigh the backpack, take one pocket out, weigh again. The difference is that pocket. Example: 30,546 with all MCP servers and 25,803 with none means MCP weighs about 4.7k.
 
+## The safe-change loop
+
+`cdiet` can run the whole method with a snapshot before, a candidate you A/B, and a rollback if it goes wrong. Everything up to the A/B is read-only on your config; the only step that changes it is the one you do by hand.
+
+```sh
+cdiet doctor                                  # 1. is the machine ready? exit 1 on any failed check
+cdiet snapshot --out before.json              # 2. sizes, settings state, start medians
+cdiet backup                                  # 3. copy settings files to ~/.context-diet/backups/<UTC time>/
+cdiet plan --out plan.json                    # 4. suggested changes (skills, MCP denials, Artifact keys); add --hide for hides
+cdiet apply plan.json --arm diet              # 5. writes arms/diet.json from your live settings; live files untouched
+cdiet ab quick --prompts prompts.tsv --a ~/.claude/settings.json --b arms/diet.json --model MODEL_ID   # 6. A/B (ab/README.md)
+# 7. apply the change by hand (edit settings.json or the source it is rendered from)
+cdiet snapshot --out after.json               # 8.
+cdiet compare before.json after.json          # 9. exit 1 if anything grew (--allow-growth to accept)
+cdiet rollback ~/.context-diet/backups/<UTC time> --yes   # 10. only if needed
+```
+
+- `doctor` checks Python, the script tree, the client CLIs on PATH, the Claude config and sessions, the Artifact state, whether `ANTHROPIC_API_KEY` is set, and whether Codex, Kiro and OpenCode are present. It reports `ok`, `warn`, `fail` or `skip`; warnings do not fail.
+- `snapshot` records the size-ratchet sizes, a settings summary (sha256, `skillOverrides`, `deniedMcpServers`, Artifact keys) and each client's median start. `--no-measure` skips the session readers. `--out` inside the config dir is refused.
+- `backup` copies each client's settings and instruction files (for Claude: `settings.json`, `settings.local.json`, `CLAUDE.md`, `.claude.json`) with a `manifest.json` of sha256 sums. `--client` limits it, `--dry-run` lists the copies. It does not copy `skills/` or `agents/`; keep copying those by hand (step 1).
+- `plan` runs `audit skills` and `audit mcp` with `--json` and reads settings.json for Artifact keys. A source with no sessions is skipped with a note; if every source fails it exits 3. The PLAN is a JSON file of numbered changes (`set`, `append-unique`, `delete`), each with a reason and source.
+- `apply` writes the full candidate settings to `./arms/NAME.json` (`--out DIR` to move it) starting from `--base` (default your live settings, read only). `--only ID` and `--skip ID` pick changes, `--dry-run` shows them. It refuses (exit 2) any output path that is a live settings file or inside a client config dir. Use the candidate with `claude --settings arms/diet.json` or as an arm for `cdiet ab`.
+- `compare` reports entries added, removed, grown or shrunk, `skillOverrides` and denied-MCP changes, and the change in each client's median start.
+- `rollback` checks every sha256 first (a mismatch exits 3 and restores nothing). Without `--yes` it only lists what it would restore and exits 2. With `--yes` it saves your current files to `<dir>.pre-rollback-<time>` and then restores. `--only CLIENT` and `--dry-run` narrow it.
+- In CI, `cdiet ratchet --ci --baseline FILE` is the gate: check only, never writes, and one `::error` annotation per entry that grew.
+
 ## Steps
 
 ### 1. Back up
 
-Every change is a file edit, so rollback is a copy back.
+Every change is a file edit, so rollback is a copy back. `cdiet backup` does the settings and instruction files and `cdiet rollback BACKUP_DIR --yes` puts them back. Skills and agents are folders it does not copy, so add those by hand:
 
 ```sh
+cdiet backup
 B=~/.claude/backup/context-diet-$(date +%Y%m%d); mkdir -p $B
-cp ~/.claude/settings.json ~/.claude/CLAUDE.md $B/
 cp -R ~/.claude/skills $B/skills
-# rollback: copy back, then start a new session
+# rollback: cdiet rollback <backup dir> --yes, copy skills back, then start a new session
 ```
 
 Settings, agent files, skill tiers and MCP denials show up in new sessions. A restart is also how you confirm a rollback worked.
@@ -117,11 +143,11 @@ Every session is a JSONL under `~/.claude/projects/`. Two signals per skill:
 - Auto: an assistant `tool_use` block named `Skill`, with `input.skill` naming it. Claude picked it.
 - Typed: a user message containing `<command-name>/name</command-name>`. You asked for it.
 
-`audit/skill-usage.py` counts both per skill (recency window `--window-days`, default 30). It reads the current project's sessions by default; skill usage is global, so pass `--all-projects` for tiering decisions. It does not count MCP calls; `audit/mcp-usage.py` does. It reads the same transcripts with the same scoping flags (`--project`, `--all-projects`, `--window-days`, headless runs skipped), counts `mcp__<server>__<tool>` calls per server (a message split over several lines counts once), and joins them with the servers in your config (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, plus the project's `.mcp.json`; override with `--config`):
+`cdiet audit usage` counts both per skill (recency window `--since DAYS`, default 30; `--window-days` is a deprecated alias). It reads the current project's sessions by default; skill usage is global, so pass `--all-projects` for tiering decisions. It does not count MCP calls; `cdiet audit mcp` does. It reads the same transcripts with the same scoping flags (`--project`, `--all-projects`, `--since`; headless runs are skipped unless `--all-entrypoints`), counts `mcp__<server>__<tool>` calls per server (a message split over several lines counts once), and joins them with the servers in your config (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`, plus the project's `.mcp.json`; override with `--config`):
 
 ```sh
-python3 audit/mcp-usage.py --all-projects          # table + deniedMcpServers block
-python3 audit/mcp-usage.py --all-projects --json   # or --csv
+cdiet audit mcp --all-projects          # table + deniedMcpServers block
+cdiet audit mcp --all-projects --json   # or --csv
 ```
 
 Columns: server, calls in the window, last used, configured (yes/no), suggestion (`deny` for a configured server with 0 calls, else `keep`). Connector names with spaces or dots ("claude.ai Some Connector") show up in tool names as `claude_ai_Some_Connector`; the tool maps them back. Servers that were called but are not in a config file (claude.ai connectors, plugin servers) show `configured: no` and are listed under the table. Read-only.
@@ -193,7 +219,7 @@ Decision rules (from step 3 counts):
 - Keep any decision you made by hand. The rules only suggest.
 - Age is when git first added the skill, not the file time: a fresh clone or checkout makes every file look new.
 
-`audit/audit.py` prints these suggestions with `--hide`. It doesn't apply them. Without `--hide` it only suggests listing skills again, because "never used" is not "never needed": in one repo, a batch of 25 never-used skills went name-only and recall on prompts written for them fell from 17% to 9%, for a saving of about 100 tokens (the listing budget refilled). A/B every hide (`ab/README.md`) and keep only the ones where recall holds.
+`cdiet audit skills` prints these suggestions with `--hide`. It doesn't apply them. Without `--hide` it only suggests listing skills again, because "never used" is not "never needed": in one repo, a batch of 25 never-used skills went name-only and recall on prompts written for them fell from 17% to 9%, for a saving of about 100 tokens (the listing budget refilled). A/B every hide (`ab/README.md`) and keep only the ones where recall holds.
 
 Watch out for look-alikes. Hiding all but the top 15 took wrong picks from 2% to 7%, because Claude guessed a similarly named skill. Keep siblings (two "status" skills, two "review" skills) fully listed.
 
@@ -210,7 +236,7 @@ A listed description is paid in every session and every subagent that has the Sk
 
 Result: trimming 9 long descriptions to 600 chars or less kept every one firing on plain-word prompts (27/27 over 3 reps).
 
-`audit/skill-lint.py --settings ~/.claude/settings.json` flags over-cap descriptions on fully listed skills; `audit/audit.py` also flags listed descriptions that name a hidden skill.
+`cdiet lint skills --settings ~/.claude/settings.json` flags over-cap descriptions on fully listed skills; `cdiet audit skills` also flags listed descriptions that name a hidden skill.
 
 ### 7. Tier the built-in skills too
 
@@ -233,11 +259,11 @@ What didn't help:
 - A `use-this-skill-when-` prefix added nothing over the same names without it, and cost ~300 start tokens.
 - Skills that already had clear names lost ground when renamed. Only rename the opaque ones.
 
-Renamed skills can't be typed by their old name, so tell yourself (and update any CLAUDE.md pointers). `ab/make_rename_arms.py` builds the before/after arms for this A/B.
+Renamed skills can't be typed by their old name, so tell yourself (and update any CLAUDE.md pointers). `cdiet ab rename-arms` builds the before/after arms for this A/B.
 
 ### 9. Turn off the Artifact tool
 
-Some built-in tools have huge definitions, and headless runs don't load them, so `-p` ablation never shows them. Probe real sessions instead: `measure/probe-interactive.sh --disallowedTools X` vs a plain run. On our setup the Artifact tool (publishes pages to claude.ai) was 14.6k of a 49.3k start. A fresh start is ~30.2k with it off vs ~45k on. Removing any one smaller tool moved the total 3k to 5k, too close to the noise to trust one at a time.
+Some built-in tools have huge definitions, and headless runs don't load them, so `-p` ablation never shows them. Probe real sessions instead: `cdiet measure tools --model MODEL_ID X` runs a plain session, then one with `--disallowedTools X`. On our setup the Artifact tool (publishes pages to claude.ai) was 14.6k of a 49.3k start. A fresh start is ~30.2k with it off vs ~45k on. Removing any one smaller tool moved the total 3k to 5k, too close to the noise to trust one at a time.
 
 Turn it off with an env export in your shell rc:
 
@@ -248,7 +274,7 @@ export CLAUDE_CODE_DISABLE_ARTIFACT=1
 
 Don't use `"enableArtifact": false` in settings.json. Nothing overrides that key, and running sessions hot-reload it. So "off" reaches live sessions, but "on" never does, and you can't get the tool back for one publish.
 
-To publish, use a throwaway side session that starts without the export: `tools/publish-artifact.sh`. `tools/artifacts.sh` handles the related artifact chores. Your normal sessions stay lean.
+To publish, use a throwaway side session that starts without the export: `cdiet artifact publish`. `cdiet artifact status` shows how Artifact is switched off, and `cdiet artifact fix` removes the blocking settings keys (it backs settings.json up first; `--dry-run` shows what it would remove). `cdiet artifact publish` is a MODEL command: it needs `--model`, strips `ANTHROPIC_API_KEY` unless `--keep-api-key`, waits up to `--deadline` seconds (`--timeout` is a deprecated alias), and runs on its own private tmux socket. Your normal sessions stay lean.
 
 Never disallow ToolSearch. Every MCP schema then loads in full. Our start went from 49k to 101k.
 
@@ -263,7 +289,7 @@ Global memory loads in every session and subagent. Keep invariants there (rules 
 - Before structural claims or delegating code research, load the `code-graph` skill.
 ```
 
-- After hiding anything (`user-invocable-only` or `off`), run `python3 audit/handoff-lint.py --settings <settings.json>` to catch commands, skills, agents or CLAUDE.md that still tell the model to run a hidden one. Fix by rewording to "ask the user to type /x" or by un-hiding.
+- After hiding anything (`user-invocable-only` or `off`), run `cdiet lint handoffs --settings <settings.json>` to catch commands, skills, agents or CLAUDE.md that still tell the model to run a hidden one. Fix by rewording to "ask the user to type /x" or by un-hiding.
 - Set the pointed-to skill to at least `name-only`. A `user-invocable-only` skill can't be loaded by Claude.
 - Check whether an MCP server already injects the same guidance via its instructions block. Ours did.
 - Measured: one 2.4 KB block became 3 lines and saved 925 tokens per context.
@@ -273,9 +299,9 @@ Blocks between installer markers (`<!-- tool:start -->` ... `<!-- tool:end -->`)
 After shrinking, lint the always-loaded files so the savings do not silently erode:
 
 ```sh
-python3 audit/memory-lint.py                  # global CLAUDE.md and its @imports
-python3 audit/memory-lint.py --project DIR    # plus DIR/CLAUDE.md and DIR/.claude/CLAUDE.md
-python3 audit/memory-lint.py FILE...          # explicit files only; add --json for machine output
+cdiet lint memory                  # global CLAUDE.md and its @imports
+cdiet lint memory --with-project-md DIR    # plus DIR/CLAUDE.md and DIR/.claude/CLAUDE.md
+cdiet lint memory FILE...          # explicit files only; add --json for machine output
 ```
 
 Rules, each with file:line and a fix hint:
@@ -286,11 +312,11 @@ Rules, each with file:line and a fix hint:
 - ML004 warning: the same instruction in more than one place (40+ chars, compared after stripping bullets and emphasis, case and spacing).
 - ML005 info: a file over 60 lines with no pointer to a skill or another file. Move procedures into skills.
 
-Code fences are ignored. Exit 1 only on ML001. There is deliberately no score or size threshold.
+Code fences are ignored. Exit 1 only on ML001; a named file that is missing exits 3. There is deliberately no score or size threshold.
 
 ### 11. Prune MCP servers
 
-With tool search on (the default), each MCP tool costs one line until used, but every server's instructions block loads in full. Count calls per server with `python3 audit/mcp-usage.py --all-projects` (step 3) and drop the zeros. It prints a ready-to-paste block for the servers it suggests denying:
+With tool search on (the default), each MCP tool costs one line until used, but every server's instructions block loads in full. Count calls per server with `cdiet audit mcp --all-projects` (step 3) and drop the zeros. It prints a ready-to-paste block for the servers it suggests denying:
 
 ```jsonc
 "deniedMcpServers": [{"serverName": "claude.ai Idle Thing"}]
@@ -314,14 +340,14 @@ Denying two unused connectors saved 1.6k per context. Their tool lines were smal
 
 Hiding, trimming or renaming skills is only safe if Claude still picks the same skills. Replay your own real prompts. The pipeline lives in `ab/` (see `ab/README.md`).
 
-Build the cases (`ab/mine.py`, `ab/filter.py`, `ab/synth.py`):
+Build the cases (`cdiet ab mine`, `cdiet ab filter`, `cdiet ab synth`):
 
 - Positives: every user turn followed by an auto Skill call. The label is that skill. If several fired, store them all as an accept set.
 - Negatives: short prompts where no skill fired. Used for false fires.
 - Filter: a cheap model keeps only prompts that make sense standalone. "yes" and "do 2 and 3" are noise.
 - Add a few synthetic prompts for skills with no history.
 
-Run the arms (`ab/make_arms.py`, `ab/make_rename_arms.py`, `ab/run.py`). Each arm is a settings file with a full `skillOverrides` map. Every case runs under every arm with read-only tools, from a dedicated cwd:
+Run the arms (`cdiet ab arms`, `cdiet ab rename-arms`, `cdiet ab run`). Each arm is a settings file with a full `skillOverrides` map. Every case runs under every arm with read-only tools, from a dedicated cwd:
 
 ```sh
 claude -p "$PROMPT" --model sonnet --settings arms/B.json \
@@ -329,7 +355,7 @@ claude -p "$PROMPT" --model sonnet --settings arms/B.json \
   --max-turns 2 --output-format stream-json --verbose
 ```
 
-Score it (`ab/report.py`):
+Score it (`cdiet ab report`):
 
 | Metric | Definition | Why |
 |---|---|---|
@@ -343,9 +369,11 @@ Score it (`ab/report.py`):
 - Leave skills hidden in an arm out of that arm's recall.
 - 2 reps per arm for a whole-config change; 3 reps on a small case file for one description fix.
 - About 450 runs and 20 minutes per round at 8 parallel jobs.
-- `ab/quick_ab.py` is the small version for a single-description check.
+- `cdiet ab quick` is the small version for a single-description check.
+- `cdiet ab verdict` turns a round into keep or park (exit 0 or 1; 2 usage or rule error, 3 missing file). Write the rule before the data (`ab/README.md`).
+- Every model step takes `--dry-run` (prints the planned call count, runs nothing), `--deadline SECS` and `--model ID` (required). `ANTHROPIC_API_KEY` is stripped from the child unless you pass `--keep-api-key`.
 
-Also build the control arm (`make_rename_arms.py ... --control`, see `ab/README.md`) so the report carries a `control ...: harness can detect loss: yes/no` line. If it says `no`, do not read "no regression" as a pass: the prompt set cannot detect loss.
+Also build the control arm (`cdiet ab rename-arms ... --control`, see `ab/README.md`) so the report carries a `control ...: harness can detect loss: yes/no` line. If it says `no`, do not read "no regression" as a pass: the prompt set cannot detect loss.
 
 Most "wrong picks" were label noise. Read every miss before editing a description. And grep the file to confirm your edit landed before running the "after" arm.
 
@@ -354,8 +382,8 @@ Most "wrong picks" were label noise. Read every miss before editing a descriptio
 Skills pile up. Five new ones arrived during this pass and pushed the baseline back up.
 
 - New skills start `name-only`, with a trigger-shaped name and a description of 600 chars or less. Promote after real use.
-- Monthly audit: re-run `audit/skill-usage.py`, `audit/audit.py` and `audit/skill-lint.py`, and record the baseline with `measure/start_tokens.py`. Read-only: it suggests, you apply.
-- Pin what you saved so it cannot creep back: `python3 audit/size-ratchet.py --baseline ~/context-diet-baseline.json [--project DIR]`. The first run writes the baseline. Later runs print `GREW`/`NEW` lines and exit 1 when CLAUDE.md (imports included), `agents/*.md`, or a skill's listing cost grew; `SHRANK`/`GONE` do not fail. After a deliberate change, re-pin with `--update`. Run it from a hook or CI.
+- Monthly audit: re-run `cdiet audit usage`, `cdiet audit skills` and `cdiet lint skills`, and record the baseline with `cdiet measure claude`. Read-only: it suggests, you apply.
+- Pin what you saved so it cannot creep back: `cdiet ratchet check --baseline ~/context-diet-baseline.json [--with-project-md DIR]`. The first run writes the baseline. Later runs print `GREW`/`NEW` lines and exit 1 when CLAUDE.md (imports included), `agents/*.md`, or a skill's listing cost grew; `SHRANK`/`GONE` do not fail. After a deliberate change, re-pin with `cdiet ratchet update --baseline FILE`. Run it from a hook, or in CI as `cdiet ratchet --ci --baseline FILE`: it never writes the baseline, exits 3 if the baseline is missing, and prints a GitHub Actions `::error title=size-ratchet::<entry> grew from A to B (limit L)` line per entry that grew.
 - Schedule it with launchd, cron or systemd. Those don't load your shell profile, so set PATH inside the script and call the `claude` binary, not a shell function.
 
 ### 14. Optional: a hint hook
@@ -375,12 +403,12 @@ Build it only if step 12 shows recall dropping. On our setup, name-only skills w
 | "Lean" run costs more than baseline (42k) | `--tools` without ToolSearch loads every MCP schema in full | Empty MCP config, or include ToolSearch |
 | Disallowing ToolSearch: 49k -> 101k | Same thing, in a main session | Never disallow ToolSearch |
 | Headless says 28k, real sessions start at 49k | `-p` skips interactive-only context (agent listing, output style, built-in and plugin skills, Artifact) | Report real first-turn usage; use `-p` only for per-part deltas |
-| "no-skills" run costs more than baseline | With skills off, Claude Code inlines the `workflow-authoring` skill (about 17k chars) into the Workflow tool, which outweighs the listing it dropped | Compare `no-workflow` with `no-skills` (`ablate.sh` does both) |
+| "no-skills" run costs more than baseline | With skills off, Claude Code inlines the `workflow-authoring` skill (about 17k chars) into the Workflow tool, which outweighs the listing it dropped | Compare `no-workflow` with `no-skills` (`cdiet measure ablate` does both) |
 | "Lean tools" and "no skills" look the same | Leaving `Skill` out of `--tools` also drops the listing | Change one thing per run |
 | Subagent numbers don't line up | Agent types start at different sizes (workflow 42.3k, general-purpose 34.8k, lean 9.6k), and every type adds your CLAUDE.md on top | Compare the same type; read usage from the transcript |
 | Subagent didn't shrink after a CLAUDE.md edit | It was spawned from a session open before the edit (ours: 19.9k from the old session, 14.1k from a new one) | Spawn it from a new session |
 | Baseline or "after" number looks unchanged | settings.json or CLAUDE.md is rendered from another source (a dotfiles generator), and the render hasn't run, or it overwrote your edit | Run the render step before measuring, and edit the source, not the rendered file |
-| Artifact tool won't come back on | `enableArtifact: false` in settings wins over everything and hot-reloads into live sessions | Use the `CLAUDE_CODE_DISABLE_ARTIFACT=1` env export; publish via `tools/publish-artifact.sh` |
+| Artifact tool won't come back on | `enableArtifact: false` in settings wins over everything and hot-reloads into live sessions | Use the `CLAUDE_CODE_DISABLE_ARTIFACT=1` env export; publish via `cdiet artifact publish` |
 | First session after re-enabling a tool still lacks it | Pre-warmed sessions keep the settings they started with | Open a second new session |
 | Usage counts jump after testing | A/B and ablation runs write session logs | Filter headless test sessions and the A/B cwd |
 | `disabled for model invocation` errors | A listed description names a hidden skill | Point at "the user command /x" |
@@ -391,31 +419,32 @@ Build it only if step 12 shows recall dropping. On our setup, name-only skills w
 | Token medians differ between rounds | Run directory changed | Compare only arms within one round |
 | `Agent type 'lean' not found` | Agents load at session start | New session |
 | Audit hides a skill CLAUDE.md points to | Typed-only rule fires on a pointer target | Keep explicit name-only decisions |
-| Baseline creeps back up | New skills default to fully listed | Name-only probation plus monthly audit. Pin sizes with `audit/size-ratchet.py` (step 13); it fails when any tracked file or skill listing grows |
+| Baseline creeps back up | New skills default to fully listed | Name-only probation plus monthly audit. Pin sizes with `cdiet ratchet check` (step 13); it fails when any tracked file or skill listing grows |
 | Scheduled audit can't find `claude` | launchd/cron skip your shell profile | Set PATH in the script |
 | `zsh: no matches found` | Unquoted `--include=*.jsonl` got globbed | Quote it |
 
 ## Checklist
 
-- [ ] Back up settings.json, CLAUDE.md and the skills folder.
-- [ ] Record the real start: `measure/start_tokens.py` on recent short-prompt sessions.
-- [ ] Run `measure/ablate.sh -m MODEL_ID`; write down base, MCP, memory and floor.
+- [ ] `cdiet doctor`, then `cdiet snapshot --out before.json`.
+- [ ] Back up settings.json, CLAUDE.md and the skills folder (`cdiet backup` plus a copy of `skills/`).
+- [ ] Record the real start: `cdiet measure claude` on recent short-prompt sessions.
+- [ ] Run `cdiet measure ablate -m MODEL_ID`; write down base, MCP, memory and floor.
 - [ ] Spawn one default subagent and read its first-turn usage.
-- [ ] Mine 30 days with `audit/skill-usage.py --all-projects`. Filter out test runs.
+- [ ] Mine 30 days with `cdiet audit usage --all-projects`. Filter out test runs.
 - [ ] Install `agents/lean.md`, add the default-to-lean rule to CLAUDE.md. Restart.
-- [ ] Apply skill tiers from the rules (`audit/audit.py`). Keep look-alikes listed.
+- [ ] Apply skill tiers from the rules (`cdiet audit skills`). Keep look-alikes listed.
 - [ ] Set rarely used built-in skills to `name-only`.
 - [ ] Trim listed descriptions to 600 chars; overflow to `## More triggers`; scope sentences on greedy skills.
-- [ ] Run `audit/skill-lint.py --settings ~/.claude/settings.json` (or your `$CLAUDE_CONFIG_DIR`) and `audit/audit.py`; reword any listed description that names a hidden skill.
-- [ ] Rename opaque name-only skills to trigger-shaped names; A/B with `ab/make_rename_arms.py`.
-- [ ] Export `CLAUDE_CODE_DISABLE_ARTIFACT=1` in your shell rc (not the settings key); publish via `tools/publish-artifact.sh`.
-- [ ] Probe other heavy built-in tools with `measure/probe-interactive.sh --disallowedTools X`.
-- [ ] Move procedures out of CLAUDE.md into skills; leave one-line pointers. Run `audit/memory-lint.py` and fix any ML001.
-- [ ] Deny or remove MCP servers with zero calls (`audit/mcp-usage.py --all-projects`).
+- [ ] Run `cdiet lint skills --settings ~/.claude/settings.json` (or your `$CLAUDE_CONFIG_DIR`) and `cdiet audit skills`; reword any listed description that names a hidden skill.
+- [ ] Rename opaque name-only skills to trigger-shaped names; A/B with `cdiet ab rename-arms`.
+- [ ] Export `CLAUDE_CODE_DISABLE_ARTIFACT=1` in your shell rc (not the settings key); publish via `cdiet artifact publish`.
+- [ ] Probe other heavy built-in tools with `cdiet measure tools --model MODEL_ID X`.
+- [ ] Move procedures out of CLAUDE.md into skills; leave one-line pointers. Run `cdiet lint memory` and fix any ML001.
+- [ ] Deny or remove MCP servers with zero calls (`cdiet audit mcp --all-projects`).
 - [ ] A/B new settings against old on real prompts (`ab/`); adopt only if recall holds and wrong picks don't rise.
-- [ ] Build the A/B control arm (`ab/make_rename_arms.py --control`); the report must say `harness can detect loss: yes`.
-- [ ] Pin sizes: `audit/size-ratchet.py --baseline FILE` (first run writes it), then run it from a hook or CI.
-- [ ] Open a few fresh sessions and record the new real baseline.
+- [ ] Build the A/B control arm (`cdiet ab rename-arms --control`); the report must say `harness can detect loss: yes`.
+- [ ] Pin sizes: `cdiet ratchet check --baseline FILE` (first run writes it), then run it from a hook or CI.
+- [ ] Open a few fresh sessions and record the new real baseline: `cdiet snapshot --out after.json`, then `cdiet compare before.json after.json`.
 - [ ] New skills start name-only; schedule the monthly audit.
 
 Figures come from one heavy setup on Claude Code 2.1.29x with Sonnet. Your parts will weigh differently, which is why you measure first. Setting names (`skillOverrides`, `deniedMcpServers`, `disableClaudeAiConnectors`) come from current Claude Code docs; check them against your version.

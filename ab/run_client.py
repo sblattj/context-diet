@@ -16,7 +16,15 @@ model request.
   run_client.py build --client codex --arms-root DIR      # build + free check (no model call)
   run_client.py check --client codex --arms-root DIR      # re-check only
   run_client.py probe --client codex --arms-root DIR --arm listed --prompt "..."
-  run_client.py run   --client codex --arms-root DIR --cases cases.jsonl --out results.jsonl
+  run_client.py run   --client codex --arms-root DIR --cases cases.jsonl --out results.jsonl --model ID
+
+`probe` and `run` call a model: --model ID is required (no default, no bare "haiku"). --dry-run
+prints the planned client command lines and the run count, and spawns nothing. ANTHROPIC_API_KEY
+is removed from the client's environment unless --keep-api-key (every other variable, e.g.
+OPENAI_API_KEY, is passed through unchanged). --overrides defaults to <config dir>/settings.json
+($CLAUDE_CONFIG_DIR or --config-dir, else ~/.claude/settings.json) and is only ever read.
+`check` takes --json. Exit codes: 0 ok, 1 a check failed or a run errored, 2 usage (e.g. no
+--model), 3 environment (client binary, manifest, overrides or cases file missing).
 
 Records match run.py's (arm, case, rep, label, expected, skills, start_tokens, excluded,
 error, ...), so report.py reads them unchanged. A positive is excluded (no call) when
@@ -35,6 +43,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -42,7 +51,10 @@ import tempfile
 import threading
 import time
 
-import _claude
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+
+import _claude  # noqa: E402
+import cli  # noqa: E402
 
 ARMS = ("listed", "index", "hidden")
 INDEX_HEAD = "Other skills (not listed above)."
@@ -61,8 +73,13 @@ def index_paragraph(store, names):
 
 def name_only_skills(overrides_path):
     """Base names that are `name-only` in a Claude settings file's skillOverrides."""
-    with open(os.path.expanduser(overrides_path), encoding="utf-8") as fh:
-        ov = json.load(fh).get("skillOverrides", {})
+    try:
+        with open(os.path.expanduser(overrides_path), encoding="utf-8") as fh:
+            ov = json.load(fh).get("skillOverrides", {})
+    except OSError as e:
+        raise cli.EnvError("cannot read the skill overrides file %s: %s" % (overrides_path, e.strerror or e))
+    except ValueError as e:
+        raise cli.EnvError("skill overrides file %s is not JSON: %s" % (overrides_path, e))
     return {k.split(":")[-1] for k, v in ov.items() if v == "name-only"}
 
 
@@ -249,6 +266,12 @@ class CodexAdapter:
             raise RuntimeError("prompt-input exited %d: %s" % (p.returncode, p.stderr[-300:].decode("utf-8", "replace")))
         return self.parse_prompt_input(json.loads(p.stdout.decode("utf-8")))
 
+    def required_bins(self, cmd):
+        return [("--codex-bin", self.codex_bin)] + ([("--bun-bin", self.bun_bin)] if cmd in ("probe", "run") else [])
+
+    def plan_cmd(self, prompt, cwd, opts):
+        return [self.bun_bin] + self.ach_args(prompt, opts)
+
     def ach_args(self, prompt, opts):
         extra = "--skip-git-repo-check --sandbox read-only"
         args = [self.ach_ts, "run", "--agent", "codex", "--wall-ms", str(int(opts.deadline * 1000)),
@@ -341,7 +364,8 @@ class CodexAdapter:
             env = {"CODEX_HOME": root,
                    "PATH": os.path.dirname(self.codex_bin) + os.pathsep + os.environ.get("PATH", "")}
             out, rc = _claude.run_claude(self.ach_args(prompt, opts), deadline=opts.deadline + 30,
-                                         cwd=cwd, strip_api_key=False, extra_env=env,
+                                         cwd=cwd, strip_api_key=not getattr(opts, "keep_api_key", False),
+                                         extra_env=env,
                                          claude_bin=self.bun_bin)
             with open(os.path.join(cwd, ".ach-result.json"), "w", encoding="utf-8") as fh:
                 fh.write(out)  # raw evidence; the run is over, the agent never sees it
@@ -514,6 +538,12 @@ class AgyAdapter:
 
     # -- runs ---------------------------------------------------------------
 
+    def required_bins(self, cmd):
+        return [("--agy-bin", self.agy_bin)]
+
+    def plan_cmd(self, prompt, cwd, opts):
+        return self.args(prompt, opts)
+
     def args(self, prompt, opts):
         a = [self.agy_bin, "-p", prompt, "--output-format", "stream-json",
              "--print-timeout", "%ds" % int(opts.deadline)]
@@ -599,6 +629,8 @@ class AgyAdapter:
         root = os.path.abspath(root)
         try:
             env = dict(os.environ, HOME=root)
+            if not getattr(opts, "keep_api_key", False):
+                env.pop("ANTHROPIC_API_KEY", None)
             try:
                 p = subprocess.run(self.args(prompt, opts), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                    capture_output=True, timeout=opts.deadline + 30)
@@ -696,8 +728,10 @@ class OmpAdapter:
         return not any(fm.get(k, "").lower() == "true" for k in ("hide", "disable-model-invocation",
                                                                  "disableModelInvocation"))
 
-    def env(self, root):
+    def env(self, root, keep_api_key=True):
         e = dict(os.environ, PI_CODING_AGENT_DIR=root)
+        if not keep_api_key:
+            e.pop("ANTHROPIC_API_KEY", None)
         for k in ("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR"):
             e.pop(k, None)
         return e
@@ -782,6 +816,12 @@ class OmpAdapter:
         res["model"] = (st.get("model") or {}).get("id")
         return res
 
+    def required_bins(self, cmd):
+        return [("--omp-bin", self.omp_bin)]
+
+    def plan_cmd(self, prompt, cwd, opts):
+        return self.args(prompt, opts, os.path.join(cwd, ".omp-session"))
+
     def args(self, prompt, opts, session_dir):
         a = [self.omp_bin, "-p", "--no-title", "--session-dir", session_dir,
              "--max-time", str(int(opts.deadline))]
@@ -833,7 +873,8 @@ class OmpAdapter:
             sdir = os.path.join(cwd, ".omp-session")
             os.makedirs(sdir, exist_ok=True)
             try:
-                p = subprocess.run(self.args(prompt, opts, sdir), cwd=cwd, env=self.env(root),
+                p = subprocess.run(self.args(prompt, opts, sdir), cwd=cwd,
+                                   env=self.env(root, getattr(opts, "keep_api_key", False)),
                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=opts.deadline + 30)
                 out, rc = p.stdout.decode("utf-8", "replace"), p.returncode
             except subprocess.TimeoutExpired as e:
@@ -871,19 +912,40 @@ def arm_root(arms_root, arm):
 
 
 def load_manifest(arms_root):
-    with open(os.path.join(arms_root, "manifest.json"), encoding="utf-8") as fh:
-        return json.load(fh)
+    path = os.path.join(arms_root, "manifest.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError as e:
+        raise cli.EnvError("no arms manifest at %s (%s); run `build` first" % (path, e.strerror or e))
+    except ValueError as e:
+        raise cli.EnvError("arms manifest %s is not JSON: %s" % (path, e))
+
+
+def _is_executable(path):
+    if os.sep in path:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    return shutil.which(path) is not None
+
+
+def require_bins(ad, cmd):
+    """Exit 3 up front when a binary the command needs is missing (never under --dry-run)."""
+    for flag, path in ad.required_bins(cmd):
+        if not _is_executable(path):
+            raise cli.EnvError("%s client binary not found or not executable: %s (set %s)"
+                               % (ad.name, path, flag))
 
 
 def cmd_build(a, ad):
     arms_root = os.path.abspath(a.arms_root)
-    os.makedirs(arms_root, exist_ok=True)
     catalog = ad.discover()
+    name_only = name_only_skills(a.overrides)
+    os.makedirs(arms_root, exist_ok=True)
     store = os.path.join(arms_root, "store")
     in_store = build_store(store, catalog)
     invocable = getattr(ad, "model_invocable", None) or model_invocable
     visible = {n: d for n, d in catalog.items() if n in in_store and invocable(os.path.join(store, n))}
-    plan = plan_arms(visible, name_only_skills(a.overrides), store)
+    plan = plan_arms(visible, name_only, store)
     for arm in ARMS:
         ad.build_arm(arm, arm_root(arms_root, arm), plan[arm], catalog)
     man = {"client": ad.name, "store": store, "arms": list(ARMS), "plan": plan,
@@ -891,33 +953,44 @@ def cmd_build(a, ad):
            "not_model_invocable": sorted(set(in_store) - set(visible))}
     with open(os.path.join(arms_root, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(man, fh, indent=1)
-    print("built %d arms under %s (store %d skills; no SKILL.md: %s; not model-invocable: %s)" % (
-        len(ARMS), arms_root, len(in_store), man["skipped_no_skill_md"], man["not_model_invocable"]),
-        file=sys.stderr)
-    return cmd_check(a, ad)
+    cli.note("built %d arms under %s (store %d skills; no SKILL.md: %s; not model-invocable: %s)" % (
+        len(ARMS), arms_root, len(in_store), man["skipped_no_skill_md"], man["not_model_invocable"]))
+    return cmd_check(a, ad, command="ab client build")
 
 
-def cmd_check(a, ad):
+def cmd_check(a, ad, command="ab client check"):
     arms_root = os.path.abspath(a.arms_root)
     man = load_manifest(arms_root)
     cwd = tempfile.mkdtemp(prefix="check-", dir=arms_root)
     bad = 0
-    for arm in man["arms"]:
-        c = ad.check_arm(arm_root(arms_root, arm), cwd)
-        want = sorted(man["plan"][arm]["visible"])
-        want_index = bool(man["plan"][arm]["index"])
-        verdicts = [("catalog == plan", c["catalog"] == want),
-                    ("agents file loaded", c["agents_present"]),
-                    ("index paragraph %s" % ("once" if want_index else "absent"), c["index_present"] == want_index)]
-        print("%-7s catalog=%d (+%d system) expected=%d chars=%d index=%s" % (
-            arm, len(c["catalog"]), len(c["system"]), len(want), c["chars"], c["index_present"]))
-        for label, ok in verdicts:
-            print("  %s: %s" % ("PASS" if ok else "FAIL", label))
-            bad += 0 if ok else 1
-        if c["catalog"] != want:
-            print("  diff: missing=%s extra=%s" % (sorted(set(want) - set(c["catalog"])),
-                                                   sorted(set(c["catalog"]) - set(want))))
-    shutil.rmtree(cwd, ignore_errors=True)
+    report = []
+    try:
+        for arm in man["arms"]:
+            c = ad.check_arm(arm_root(arms_root, arm), cwd)
+            want = sorted(man["plan"][arm]["visible"])
+            want_index = bool(man["plan"][arm]["index"])
+            verdicts = [("catalog == plan", c["catalog"] == want),
+                        ("agents file loaded", c["agents_present"]),
+                        ("index paragraph %s" % ("once" if want_index else "absent"), c["index_present"] == want_index)]
+            missing, extra = sorted(set(want) - set(c["catalog"])), sorted(set(c["catalog"]) - set(want))
+            report.append({"arm": arm, "catalog": c["catalog"], "system": c["system"], "expected": want,
+                           "chars": c["chars"], "index_present": c["index_present"],
+                           "checks": [{"label": l, "ok": bool(ok)} for l, ok in verdicts],
+                           "missing": missing, "extra": extra})
+            bad += sum(0 if ok else 1 for _l, ok in verdicts)
+            if a.json:
+                continue
+            print("%-7s catalog=%d (+%d system) expected=%d chars=%d index=%s" % (
+                arm, len(c["catalog"]), len(c["system"]), len(want), c["chars"], c["index_present"]))
+            for label, ok in verdicts:
+                print("  %s: %s" % ("PASS" if ok else "FAIL", label))
+            if c["catalog"] != want:
+                print("  diff: missing=%s extra=%s" % (missing, extra))
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
+    if a.json:
+        cli.print_json({"command": command, "client": ad.name, "arms_root": arms_root,
+                        "ok": not bad, "arms": report})
     return 1 if bad else 0
 
 
@@ -947,8 +1020,28 @@ def run_case(ad, case, arm, arm_idx, rep, a, arms_root, store):
     return rec
 
 
+def _plan_line(item, argv):
+    return "%s: %s" % (item, " ".join(shlex.quote(x) for x in argv))
+
+
+def print_plan(a, ad, items, excluded=0, command="ab client run"):
+    """--dry-run output: one command line per planned run, then the count. Spawns nothing."""
+    planned = [{"key": key, "argv": ad.plan_cmd(prompt, "<cwd>", a)} for key, prompt in items]
+    if a.json:
+        cli.print_json({"command": command, "client": ad.name, "dry_run": True, "model": a.model,
+                        "runs": len(planned), "excluded": excluded, "planned": planned})
+        return 0
+    for p in planned:
+        print(_plan_line(p["key"], p["argv"]))
+    print("dry run: %d runs planned with model %s (%d excluded, no client binary spawned)"
+          % (len(planned), a.model, excluded))
+    return 0
+
+
 def cmd_probe(a, ad):
     arms_root = os.path.abspath(a.arms_root)
+    if a.dry_run:
+        return print_plan(a, ad, [("%s|probe|0" % a.arm, a.prompt)], command="ab client probe")
     os.makedirs(os.path.join(arms_root, "cwd"), exist_ok=True)
     case = {"id": "probe", "label": "positive", "skills": [], "prompt": a.prompt}
     rec = run_case(ad, case, a.arm, 0, 0, a, arms_root, load_manifest(arms_root)["store"])
@@ -959,15 +1052,19 @@ def cmd_probe(a, ad):
 def cmd_run(a, ad):
     arms_root = os.path.abspath(a.arms_root)
     man = load_manifest(arms_root)
-    os.makedirs(os.path.join(arms_root, "cwd"), exist_ok=True)
     arms = a.arm or man["arms"]
-    cases = _claude.read_jsonl(a.cases)
+    try:
+        cases = _claude.read_jsonl(a.cases)
+    except OSError as e:
+        raise cli.EnvError("cannot read the cases file %s: %s" % (a.cases, e.strerror or e))
+    except ValueError as e:
+        raise cli.UsageError("cases file %s is not JSON lines: %s" % (a.cases, e))
     if a.skip_skill:
         cases = [c for c in cases if not set(c.get("skills") or []) & set(a.skip_skill)]
     if a.limit:
         cases = cases[:a.limit]
     done = set()
-    if os.path.exists(a.out):
+    if a.out and os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as fh:
             for line in fh:
                 try:
@@ -978,8 +1075,13 @@ def cmd_run(a, ad):
                     done.add(r["key"])
     todo = [(c, arm, man["arms"].index(arm), rep) for rep in range(a.reps) for c in cases for arm in arms
             if "%s|%s|%d" % (arm, c["id"], rep) not in done]
+    if a.dry_run:
+        live = [(c, arm, idx, rep) for c, arm, idx, rep in todo if not is_excluded(c, man["store"])]
+        return print_plan(a, ad, [("%s|%s|%d" % (arm, c["id"], rep), c["prompt"]) for c, arm, _i, rep in live],
+                          excluded=len(todo) - len(live))
+    os.makedirs(os.path.join(arms_root, "cwd"), exist_ok=True)
     prog = a.progress or a.out + ".progress"
-    print("%d runs to do (%d already done)" % (len(todo), len(done)), file=sys.stderr)
+    cli.note("%d runs to do (%d already done)" % (len(todo), len(done)))
     lock, n = threading.Lock(), [0, 0]
 
     def work(item):
@@ -994,11 +1096,11 @@ def cmd_run(a, ad):
                                                        rec.get("start_tokens"), " ERROR" if rec.get("error") else "")
             with open(prog, "a", encoding="utf-8") as pf:
                 pf.write(line + "\n")
-            print(line, file=sys.stderr, flush=True)
+            cli.note(line)
 
     with cf.ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
         list(ex.map(work, todo))
-    print("done: %d runs, %d errors -> %s" % (n[0], n[1], a.out), file=sys.stderr)
+    cli.note("done: %d runs, %d errors -> %s" % (n[0], n[1], a.out))
     return 1 if n[1] else 0
 
 
@@ -1007,15 +1109,25 @@ def main(argv=None):
     ap.add_argument("cmd", choices=["build", "check", "probe", "run"])
     ap.add_argument("--client", default="codex", choices=sorted(ADAPTERS))
     ap.add_argument("--arms-root", required=True, help="dir holding <arm>/ config roots, store/, manifest.json")
-    ap.add_argument("--overrides", default="~/.claude/settings.json", help="Claude settings with skillOverrides")
+    ap.add_argument("--overrides", default=None,
+                    help="Claude settings with skillOverrides, read only "
+                         "(default: <config dir>/settings.json, i.e. ~/.claude/settings.json)")
     ap.add_argument("--cases")
     ap.add_argument("--out")
     ap.add_argument("--arm", nargs="+", help="run: subset of arms; probe: the arm (one)")
     ap.add_argument("--prompt", help="probe: the prompt")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--workers", type=int, default=1, help="arms share sqlite state per root; keep low")
-    ap.add_argument("--deadline", type=float, default=240, help="per-run wall-clock seconds (ach --wall-ms)")
-    ap.add_argument("--model", default=None, help="override the client's configured model")
+    ap.add_argument("--model", default=None, type=cli.model_arg, metavar="ID",
+                    help="probe/run: required, explicit model id (no default; bare haiku is refused)")
+    ap.add_argument("--deadline", type=cli.positive_float, default=240, metavar="SECS",
+                    help="per-run wall-clock seconds (default 240)")
+    ap.add_argument("--keep-api-key", action="store_true",
+                    help="keep ANTHROPIC_API_KEY in the client's env (default: strip it; other keys such "
+                         "as OPENAI_API_KEY are always passed through)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="probe/run: print the planned client command lines and run count, spawn nothing")
+    cli.add_common(ap)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--skip-skill", nargs="*", default=[], help="drop cases expecting any of these skills")
     ap.add_argument("--progress")
@@ -1035,21 +1147,30 @@ def main(argv=None):
                          "agy: ~/.gemini/config/skills ~/.agents/skills; "
                          "omp: ~/.omp/agent/skills ~/.claude/skills ~/.codex/skills ~/.agents/skills)")
     a = ap.parse_args(argv)
+    if a.overrides is None:
+        a.overrides = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude", "settings.json")
     kw = {k: v for k, v in (("live_home", a.live_home), ("codex_bin", a.codex_bin), ("bun_bin", a.bun_bin),
                              ("ach_ts", a.ach_ts), ("user_skill_roots", a.skill_roots), ("agy_bin", a.agy_bin),
                              ("keychains", a.keychains), ("omp_bin", a.omp_bin), ("tools", a.omp_tools)) if v}
     cls = ADAPTERS[a.client]
     accepted = inspect.signature(cls.__init__).parameters
     ad = cls(**{k: v for k, v in kw.items() if k in accepted})
+    if a.cmd in ("probe", "run") and not a.model:
+        ap.error("%s calls a model: --model ID is required" % a.cmd)
     if a.cmd == "probe":
         if not (a.arm and a.prompt):
             ap.error("probe needs --arm ARM --prompt TEXT")
         a.arm = a.arm[0]
-        return cmd_probe(a, ad)
-    if a.cmd == "run" and not (a.cases and a.out):
+    if a.cmd == "run" and not a.cases:
         ap.error("run needs --cases and --out")
-    return {"build": cmd_build, "check": cmd_check, "run": cmd_run}[a.cmd](a, ad)
+    if a.cmd == "run" and not (a.out or a.dry_run):
+        ap.error("run needs --cases and --out")
+    if a.dry_run and a.cmd not in ("probe", "run"):
+        ap.error("--dry-run applies to probe and run only")
+    if not a.dry_run:
+        require_bins(ad, a.cmd)
+    return {"build": cmd_build, "check": cmd_check, "probe": cmd_probe, "run": cmd_run}[a.cmd](a, ad)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

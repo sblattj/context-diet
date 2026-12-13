@@ -17,6 +17,8 @@ Example:
       --set 'after:deploy-*=name-only' --set 'after:old-thing=user-invocable-only'
 Also writes order.txt so run.py/report.py treat the first --arm as the baseline.
 Rules apply in order; the SKILL part is an fnmatch glob.
+Exit: 0 ok, 2 bad --set / unknown arm / bad settings content, 3 skills dir, --base-settings file
+missing or no skills found. --quiet drops the per-arm progress lines.
 """
 import argparse
 import fnmatch
@@ -24,6 +26,9 @@ import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import cli  # noqa: E402
 
 STATES = ("on", "name-only", "user-invocable-only", "off")
 
@@ -87,7 +92,7 @@ def build_arms(names, arm_names, rules, default_state="on", base=None):
             raise SystemExit("--set refers to unknown arm %r" % arm)
         hit = [n for n in names if fnmatch.fnmatchcase(n, pattern)]
         if not hit:
-            print("warning: pattern %r matched no skill (arm %s)" % (pattern, arm), file=sys.stderr)
+            cli.warn("warning: pattern %r matched no skill (arm %s)" % (pattern, arm))
         for n in hit:
             arms[arm][n] = state
     return arms
@@ -110,14 +115,28 @@ def main(argv=None):
     ap.add_argument("--base-settings", metavar="SETTINGS_JSON",
                     help="start every arm from this file's skillOverrides (e.g. ~/.claude/settings.json); "
                          "skills it doesn't mention get --default-state")
+    cli.add_common(ap, json_flag=False)
     a = ap.parse_args(argv)
 
-    names = discover(a.skills_dir)
+    try:
+        names = discover(a.skills_dir)
+    except OSError as e:
+        raise cli.EnvError("cannot read skills dir %s: %s" % (a.skills_dir, e))
     if not names:
-        raise SystemExit("no skills found in %s" % a.skills_dir)
+        raise cli.EnvError("no skills found in %s" % a.skills_dir)
     arm_names = a.arm or ["before"]
-    base = load_base(a.base_settings) if a.base_settings else None
-    arms = build_arms(names, arm_names, [parse_rule(s) for s in a.sets], a.default_state, base)
+    try:
+        base = load_base(a.base_settings) if a.base_settings else None
+    except OSError as e:
+        raise cli.EnvError("cannot read --base-settings %s: %s" % (a.base_settings, e))
+    except ValueError as e:
+        raise cli.UsageError("--base-settings %s is not valid JSON: %s" % (a.base_settings, e))
+    except SystemExit as e:
+        raise cli.UsageError(str(e.code))
+    try:
+        arms = build_arms(names, arm_names, [parse_rule(s) for s in a.sets], a.default_state, base)
+    except SystemExit as e:  # helpers keep SystemExit(msg); a message is a usage error
+        raise cli.UsageError(str(e.code))
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "order.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(arm_names) + "\n")  # run.py uses this: first arm = baseline
@@ -129,9 +148,9 @@ def main(argv=None):
         counts = {}
         for v in ov.values():
             counts[v] = counts.get(v, 0) + 1
-        print("%s: %d skills %s -> %s" % (arm, len(ov), counts, path), file=sys.stderr)
+        cli.note("%s: %d skills %s -> %s" % (arm, len(ov), counts, path))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

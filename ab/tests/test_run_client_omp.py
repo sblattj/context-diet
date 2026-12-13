@@ -165,7 +165,7 @@ class OmpEndToEnd(unittest.TestCase):
         os.environ.update(FAKE_LEAK_ROOT=self.leak, FAKE_OMP_LOG=self.log, OMP_PROFILE="work")
         self.root = os.path.join(t, "arms")
         self.common = ["--client", "omp", "--arms-root", self.root, "--overrides", self.settings,
-                       "--live-home", self.live, "--omp-bin", self.omp, "--skill-roots", self.skills, self.extra]
+                       "--live-home", self.live, "--omp-bin", self.omp, "--skill-roots", self.skills, self.extra, "--model", "test-model"]
 
     def tearDown(self):
         os.environ.clear()

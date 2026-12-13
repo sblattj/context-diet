@@ -31,7 +31,11 @@ Output in --out: manifest.json (kit sha, workspace sha, cases sha256, counts, pl
 runner snapshot), progress.log, cases.<split>.jsonl, results-<split>.jsonl,
 report-<split>.txt|json, run-<split>.log (under <profile>/ with more than one profile).
 
-Bounds: per-call --deadline; after each arm the run stops (exit 4, "aborted" in the manifest)
+Exit codes: 0 ok; 1 an arm's error rate went over the cap; 2 usage (bad flags, refused path);
+3 environment (claude binary missing, arm build failed, run.py failed). --keep-api-key is passed to
+run.py; --dry-run prints the planned call count and the first claude command line, runs nothing.
+
+Bounds: per-call --deadline; after each arm the run stops (exit 1, "aborted" in the manifest)
 when errors exceed --max-error-rate (default 0.2) of finished calls. Resume: re-run the same
 command on the same --out; finished keys are skipped and errored keys retried (run.py).
 
@@ -42,6 +46,7 @@ records the snapshot path and the sha256 of suite.py; the snapshot is removed on
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -275,7 +280,8 @@ def build_arms(arm_specs, arms_dir, ws, profile, refuse):
                 args += ["--commands-dir", os.path.join(claude, "commands")]
             if spec == "control-on":
                 args += ["--state", "on"]
-            with contextlib.redirect_stdout(sys.stderr):
+            import _claude
+            with contextlib.redirect_stdout(io.StringIO() if _claude.cli.quiet() else sys.stderr):
                 if make_rename_arms.main(args) != 0:
                     raise ValueError("make_rename_arms failed for arm %s" % name)
         elif spec == "desc-blank":
@@ -299,11 +305,13 @@ def build_arms(arm_specs, arms_dir, ws, profile, refuse):
 
 def parse_args(argv):
     import _claude
+    cli = _claude.cli
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workspace", required=True, help="dir with .claude/skills (only read)")
     ap.add_argument("--cases", required=True, help="cases .jsonl (kit or suite schema)")
     ap.add_argument("--out", required=True, help="output dir; re-run on the same dir to resume")
-    ap.add_argument("--model", required=True, type=_claude.model_arg, help="model id for the runs (required)")
+    cli.add_model_args(ap, deadline=180)
+    cli.add_common(ap, json_flag=False)
     ap.add_argument("--arm", default="baseline,control",
                     help="comma list of %s or arm .json paths; first = baseline" % "|".join(BUILTIN_ARMS))
     ap.add_argument("--split", default=None, help="split config JSON (see above)")
@@ -311,20 +319,25 @@ def parse_args(argv):
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0, help="only the first N cases of each split")
-    ap.add_argument("--deadline", type=float, default=180, help="per-call wall-clock seconds")
     ap.add_argument("--max-error-rate", type=float, default=0.2,
                     help="stop when errors exceed this share of an arm's finished calls (default 0.2)")
     ap.add_argument("--refuse", action="append", default=[], metavar="PATH",
                     help="refuse a workspace or output inside PATH (repeatable; e.g. your real checkout)")
     ap.add_argument("--claude-bin", default="claude")
-    ap.add_argument("--dry-run", action="store_true", help="build arms, split and plan; no model calls")
     return ap, ap.parse_args(argv)
 
 
 def main(argv=None):
+    import _claude
+    return _claude.cli.run(_main, argv)
+
+
+def _main(argv=None):
     ap, a = parse_args(argv)
+    import _claude
     import report
     import run
+    cli = _claude.cli
     specs = [s.strip() for s in a.arm.split(",") if s.strip()]
     for s in specs:
         if s not in BUILTIN_ARMS and not (s.endswith(".json") and os.path.isfile(s)):
@@ -342,10 +355,10 @@ def main(argv=None):
         for label, p in (("workspace", ws), ("output", out)):
             if is_inside(p, r):
                 print("suite: refusing %s %s: inside protected %s" % (label, p, r), file=sys.stderr)
-                return 3
+                return cli.EXIT_USAGE
     if is_inside(out, ws):
         print("suite: refusing output %s inside the workspace (it is only read)" % out, file=sys.stderr)
-        return 3
+        return cli.EXIT_USAGE
     if not os.path.isdir(os.path.join(ws, ".claude", "skills")):
         ap.error("no .claude/skills in workspace %s" % ws)
     try:
@@ -356,6 +369,8 @@ def main(argv=None):
     except (OSError, ValueError) as e:
         ap.error(str(e))
 
+    if not a.dry_run:
+        _claude.require_bin(a.claude_bin)
     os.makedirs(out, exist_ok=True)
     log_path = os.path.join(out, "progress.log")
 
@@ -363,7 +378,7 @@ def main(argv=None):
         line = "%s %s" % (time.strftime("%H:%M:%S"), msg)
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
-        print(line, file=sys.stderr)
+        cli.note(line)
 
     counts, files = split_cases(a.cases, splits, out)
     say("cases: %s" % json.dumps(counts))
@@ -384,6 +399,7 @@ def main(argv=None):
     m.setdefault("first_start_time", m["start_time"])
     write_json(mpath, m)
 
+    first_call = None
     for pname, profile in profiles.items():
         pdir = os.path.join(out, pname) if len(profiles) > 1 else out
         arms_dir = os.path.join(pdir, "arms")
@@ -392,11 +408,13 @@ def main(argv=None):
         except (OSError, ValueError) as e:
             print("suite: %s" % e, file=sys.stderr)
             update_manifest(mpath, aborted="arm build failed: %s" % e, end_time=now())
-            return 2
+            return cli.EXIT_ENV
         with open(os.path.join(arms_dir, "order.txt"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(names) + "\n")
         say("[%s] arms built: %s (planned calls overall: %d)" % (pname, ",".join(names), planned))
         if a.dry_run:
+            if first_call is None:
+                first_call = first_planned_call(a, files, counts, arms_dir, names[0])
             continue
         for split, cases in files.items():
             if not counts["splits"][split]:
@@ -409,6 +427,8 @@ def main(argv=None):
                          "--reps", str(a.reps), "--model", a.model, "--deadline", str(a.deadline),
                          "--workers", str(a.workers), "--progress", os.path.join(pdir, "progress-%s.log" % split),
                          "--claude-bin", a.claude_bin]
+                if a.keep_api_key:
+                    rargs.append("--keep-api-key")
                 if a.limit:
                     rargs += ["--limit", str(a.limit)]
                 with open(os.path.join(pdir, "run-%s.log" % split), "a", encoding="utf-8") as lf, \
@@ -420,13 +440,13 @@ def main(argv=None):
                     update_manifest(mpath, aborted="run.py failed for %s/%s/%s" % (pname, split, arm), end_time=now())
                     print("suite: run.py failed for %s/%s/%s, see run-%s.log" % (pname, split, arm, split),
                           file=sys.stderr)
-                    return 5
+                    return cli.EXIT_ENV
                 if fin and err > a.max_error_rate * fin:
                     why = "error rate over %g%% in %s/%s/%s (%d/%d)" % (
                         a.max_error_rate * 100, pname, split, arm, err, fin)
                     update_manifest(mpath, aborted=why, end_time=now())
                     say("stopping: " + why)
-                    return 4
+                    return cli.EXIT_FINDINGS
             for fmt, ext in (([], "txt"), (["--json"], "json")):
                 with open(os.path.join(pdir, "report-%s.%s" % (split, ext)), "w", encoding="utf-8") as fh, \
                         contextlib.redirect_stdout(fh):
@@ -435,10 +455,26 @@ def main(argv=None):
                     except Exception as e:  # noqa: BLE001 - a report failure must not lose the run
                         say("report %s.%s failed: %s" % (split, ext, e))
     if a.dry_run:
-        print("dry-run: planned model calls = %d" % planned)
+        _claude.print_plan(planned, a.claude_bin, first_call)
     update_manifest(mpath, end_time=now())
     say("done: %s" % out)
     return 0
+
+
+def first_planned_call(a, files, counts, arms_dir, arm):
+    """Args of the first claude call a real run would make (first non-empty split, first case), or None."""
+    import _claude
+    import run
+    for split, path in files.items():
+        if not counts["splits"][split]:
+            continue
+        cases = _claude.read_jsonl(path)[:a.limit or None]
+        if not cases:
+            continue
+        arm_path = os.path.join(arms_dir, arm + ".json")
+        return run.build_args(cases[0]["prompt"], arm_path, a.model, 2, None,
+                              read_json(os.path.join(arms_dir, arm + ".meta.json"), {}).get("claude_args"))
+    return None
 
 
 def snapshot_and_exec(argv):

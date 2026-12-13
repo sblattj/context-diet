@@ -23,6 +23,12 @@ Scope: by default only the CURRENT project's sessions are read
 transcript root is scoped the same way, unless it directly holds .jsonl files (one
 project's session dir), which is read as-is. Skill usage is global, so for tiering
 decisions you usually want --all-projects.
+
+Window: --since DAYS (default 30; --window-days is a deprecated alias). Headless runs are
+skipped unless --all-entrypoints (--include-headless is a deprecated alias). --json prints
+{"command": "audit usage", "rows": [...]} with the CSV columns as keys instead of the CSV.
+--now ISO treats that timestamp as now. Exit codes: 0 ok, 2 bad flags, 3 missing transcript
+directory or no sessions for the project scope.
 """
 import argparse
 import csv
@@ -36,6 +42,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import ccpaths  # noqa: E402
+import cli  # noqa: E402
 import skill_meta  # noqa: E402
 import usage_csv  # noqa: E402
 
@@ -152,6 +159,14 @@ def build_rows(stats, skills, now, window_days=30, cap=600):
     return rows
 
 
+def collect(root, skills_dirs, now, since=30, cap=600, all_entrypoints=False):
+    """Rows (HEADER order) from every transcript under root, joined with the skills on disk."""
+    stats = {}
+    for p in find_transcripts(root):
+        scan_transcript(p, stats, all_entrypoints)
+    return build_rows(stats, load_skills(skills_dirs), now, since, cap)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -161,38 +176,32 @@ def main(argv=None):
                          "or one project's session dir")
     ap.add_argument("--skills-dir", action="append", default=None,
                     help="directory of <name>/SKILL.md (repeatable; default <config>/skills)")
-    ap.add_argument("--window-days", type=int, default=30, help="recency window (default 30)")
+    cli.add_window_args(ap, last=False, since=30, legacy_since=("--window-days",), since_type=int,
+                        since_help="recency window in days (default 30)")
     ap.add_argument("--cap", type=int, default=600, help="description+when_to_use cap (default 600)")
-    ap.add_argument("--now", help="ISO timestamp to treat as now (for reproducible runs)")
     ap.add_argument("-o", "--output", help="write CSV here instead of stdout")
-    ap.add_argument("--include-headless", action="store_true",
-                    help="also count `claude -p` / SDK runs (default: interactive sessions only)")
+    cli.add_entrypoint_args(ap)
     ap.add_argument("--no-legacy-columns", action="store_true",
                     help="omit the deprecated auto_tool_use/typed_slash alias columns")
+    cli.add_common(ap)
     ccpaths.add_scope_args(ap)
     a = ap.parse_args(argv)
 
     root = a.projects_dir or default_projects_dir()
     if not os.path.isdir(root):
         print("no such transcript directory: %s" % root, file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
     try:
         root = ccpaths.resolve_root(root, a.project, a.all_projects)
     except ccpaths.ScopeError as e:
         print(e, file=sys.stderr)
-        return 2
-    now = parse_ts(a.now) if a.now else dt.datetime.now(dt.timezone.utc)
-    if now is None:
-        print("bad --now", file=sys.stderr)
-        return 2
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=dt.timezone.utc)
+        return cli.EXIT_ENV
+    now = a.now or dt.datetime.now(dt.timezone.utc)
 
-    stats = {}
-    for p in find_transcripts(root):
-        scan_transcript(p, stats, a.include_headless)
-    rows = build_rows(stats, load_skills(a.skills_dir or default_skill_dirs()),
-                      now, a.window_days, a.cap)
+    rows = collect(root, a.skills_dir or default_skill_dirs(), now, a.since, a.cap, a.all_entrypoints)
+    if a.json:
+        cli.print_json({"command": "audit usage", "rows": [dict(zip(HEADER, r)) for r in rows]})
+        return 0
     out = open(a.output, "w", newline="") if a.output else sys.stdout
     w = csv.writer(out, lineterminator="\n")
     legacy = not a.no_legacy_columns

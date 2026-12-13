@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "context-diet"
+version = "0.5.0"
+description = "Measure and cut what coding agents load before your first prompt, and A/B that your skills still fire."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+authors = [{ name = "sblattj" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Environment :: Console",
+]
+
+[project.urls]
+Homepage = "https://github.com/sblattj/context-diet"
+
+[project.scripts]
+cdiet = "context_diet.cli:main"
+
+# The scripts keep their repo paths (measure/, audit/, ab/, lib/, tools/) and import lib/ by
+# relative path, so the wheel copies each folder into the package unchanged.
+[tool.setuptools]
+packages = [
+  "context_diet",
+  "context_diet.commands",
+  "context_diet.measure",
+  "context_diet.audit",
+  "context_diet.ab",
+  "context_diet.lib",
+  "context_diet.tools",
+]
+include-package-data = false
+
+[tool.setuptools.package-dir]
+"context_diet" = "context_diet"
+"context_diet.measure" = "measure"
+"context_diet.audit" = "audit"
+"context_diet.ab" = "ab"
+"context_diet.lib" = "lib"
+"context_diet.tools" = "tools"
+
+[tool.setuptools.package-data]
+"context_diet.measure" = ["*.py", "*.sh"]
+"context_diet.audit" = ["*.py"]
+"context_diet.ab" = ["*.py", "fixtures/selftest/*"]
+"context_diet.lib" = ["*.py"]
+"context_diet.tools" = ["*.sh"]

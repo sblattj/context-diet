@@ -486,7 +486,7 @@ class RunReportTests(FakeClaudeCase):
                                 "--b", self.p("arms/b_after.json"), "--reps", "2", "--model", M,
                                 "--claude-bin", wrapper])
         o = out.getvalue()
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 1)
         self.assertIn("errored runs: A 0, B 4 (excluded from the counts above)", o)
         self.assertIn("B deploy                   0/0 (2 err) (no ok runs, left out of McNemar)", o)
         # an arm with no ok runs must not read as "only A hit"

@@ -152,15 +152,15 @@ class SuiteTests(FakeClaudeCase):
     def test_error_rate_stops_the_run(self):
         os.environ["FAKE_CLAUDE_HANG"] = "1"
         rc = self.suite("--deadline", "0.5", "--workers", "5", "--arm", "baseline")
-        self.assertEqual(rc, 4)
+        self.assertEqual(rc, 1)
         m = self.manifest()
         self.assertIn("error rate over 20%", m["aborted"])
         self.assertIn("end_time", m)
         self.assertFalse(os.path.exists(self.p("out/results-starters.jsonl")), "stopped after the first split")
 
     def test_guards(self):
-        self.assertEqual(self.suite("--refuse", self.ws, "--dry-run"), 3)
-        self.assertEqual(self.suite("--dry-run", out="ws/out"), 3)
+        self.assertEqual(self.suite("--refuse", self.ws, "--dry-run"), 2)
+        self.assertEqual(self.suite("--dry-run", out="ws/out"), 2)
         self.assertFalse(os.path.exists(os.path.join(self.ws, "out")))
         with self.assertRaises(SystemExit):
             self.suite("--arm", "baseline,nope", "--dry-run")

@@ -20,13 +20,17 @@ only with --bare, because it is hard to tell from a path or a built-in.
 
 Scan roots, relative to --root (default the current directory): .claude/commands, .claude/skills,
 .claude/agents, CLAUDE.md; override with --scan (repeatable). Directories contribute .md, .yaml and
-.yml files; markdown frontmatter is not scanned. Exit status: 1 if any finding, 2 usage error, else 0.
+.yml files; markdown frontmatter is not scanned. Exit status: 0 clean, 1 if any finding, 2 usage error (bad flag value, bad --hidden or --settings
+content), 3 --root, --hidden or --settings file missing or unreadable.
 """
 import argparse
 import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import cli  # noqa: E402
 
 DEFAULT_SCAN = [".claude/commands", ".claude/skills", ".claude/agents", "CLAUDE.md"]
 HIDING_STATES = {"user-invocable-only", "off", "disable-model-invocation"}
@@ -92,7 +96,9 @@ def hidden_from_front_matter(root, namespaces=(), separator=":"):
 def hidden_from_list(path, namespaces=(), separator=":"):
     try:
         data = json.loads(read(path))
-    except (OSError, ValueError) as e:
+    except OSError as e:
+        raise cli.EnvError("handoff-lint: cannot read --hidden %s: %s" % (path, e))
+    except ValueError as e:
         raise UsageError("--hidden %s: %s" % (path, e))
     ids = data if isinstance(data, list) else data.get("commands") if isinstance(data, dict) else None
     if not isinstance(ids, list) or not all(isinstance(x, str) for x in ids):
@@ -103,7 +109,9 @@ def hidden_from_list(path, namespaces=(), separator=":"):
 def hidden_from_settings(path, namespaces=(), separator=":"):
     try:
         data = json.loads(read(path))
-    except (OSError, ValueError) as e:
+    except OSError as e:
+        raise cli.EnvError("handoff-lint: cannot read --settings %s: %s" % (path, e))
+    except ValueError as e:
         raise UsageError("--settings %s: %s" % (path, e))
     ov = data.get("skillOverrides", {}) if isinstance(data, dict) else {}
     ids = set()
@@ -174,12 +182,12 @@ def main(argv=None):
     ap.add_argument("--namespace", action="append", default=[], metavar="NAME",
                     help="optional leading namespace dropped from refs and ids (repeatable)")
     ap.add_argument("--bare", action="store_true", help="also match a lone /name with no separator")
-    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    cli.add_common(ap)
     a = ap.parse_args(argv)
     root = os.path.abspath(os.path.expanduser(a.root))
     try:
         if not os.path.isdir(root):
-            raise UsageError("not a directory: %s" % root)
+            raise cli.EnvError("handoff-lint: not a directory: %s" % root)
         if not a.prefix or not a.separator:
             raise UsageError("--prefix and --separator must not be empty")
         ns, sep = tuple(a.namespace), a.separator
@@ -192,7 +200,7 @@ def main(argv=None):
         return 2
     findings, files = lint(root, hidden, a.scan, a.prefix, sep, ns, a.bare)
     if a.json:
-        print(json.dumps({"hidden": sorted(hidden), "files": len(files), "findings": findings}, indent=2))
+        print(json.dumps({"command": "lint handoffs", "hidden": sorted(hidden), "files": len(files), "findings": findings}, indent=2))
     else:
         for f in findings:
             print("%s:%d  %s  (hidden command %s)" % (f["file"], f["line"], f["ref"], f["command"]))
@@ -202,4 +210,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

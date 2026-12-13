@@ -102,8 +102,8 @@ class MineScopeTests(unittest.TestCase):
 
     def test_missing_project_fails_closed(self):
         os.chdir(self.tmp.name)
-        rc, err = quiet(mine.main, [self.root, "--out", self.out])
-        self.assertEqual(rc, 2)
+        rc, err = quiet(lambda a: mine.cli.run(mine.main, a), [self.root, "--out", self.out])
+        self.assertEqual(rc, 3)
         self.assertIn("--all-projects", err)
         self.assertFalse(os.path.exists(self.out))
 

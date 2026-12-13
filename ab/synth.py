@@ -20,6 +20,7 @@ import re
 import sys
 
 import _claude
+import cli  # noqa: E402  (_claude put lib/ on sys.path)
 import make_arms
 from filter import parse_ids, result_event
 from mine import is_explicit
@@ -111,9 +112,13 @@ def norm(s):
     return re.sub(r"\W+", " ", s.lower()).strip()
 
 
-def call_generator(prompt, model, deadline, strip_api_key, claude_bin, max_output_tokens):
-    args = ["-p", prompt, "--model", model, "--tools", "",
+def generator_args(prompt, model):
+    return ["-p", prompt, "--model", model, "--tools", "",
             "--output-format", "json", "--max-turns", "1", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+
+
+def call_generator(prompt, model, deadline, strip_api_key, claude_bin, max_output_tokens):
+    args = generator_args(prompt, model)
     out, _ = _claude.run_claude(args, deadline=deadline, strip_api_key=strip_api_key, claude_bin=claude_bin,
                                 extra_env={"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_output_tokens)})
     env = result_event(json.loads(out))
@@ -168,22 +173,24 @@ def selftest(model, deadline, strip_api_key=True, claude_bin="claude", out=None)
 
 
 def main(argv=None):
+    return cli.run(_main, argv)
+
+
+def _main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", nargs="?", help="cases.jsonl (from filter.py); synthetic cases are appended to it")
     ap.add_argument("--skills-dir")
     ap.add_argument("--arms", nargs="*", default=[], help="arm .json files; skills hidden from the model in any are skipped")
     ap.add_argument("--min-positives", type=int, default=1, help="generate for skills with fewer positives than this (default 1 = none mined)")
     ap.add_argument("--per-skill", type=int, default=2, help="prompts per skill (the issue gives only a total of 14)")
-    ap.add_argument("--model", required=True, type=_claude.model_arg, help="generator model id (required)")
+    cli.add_model_args(ap, deadline=120)
+    cli.add_common(ap, json_flag=False)
     ap.add_argument("--source", choices=("description", "body"), default="description",
                     help="what the generator sees: the frontmatter description (default) or the skill body "
                          "(never the description, so later description cuts are not tested circularly)")
     ap.add_argument("--negatives", type=int, default=0,
                     help="with --source body: also generate N near-miss negatives per skill")
-    ap.add_argument("--deadline", type=float, default=120)
-    ap.add_argument("--keep-api-key", action="store_true")
     ap.add_argument("--claude-bin", default="claude")
-    ap.add_argument("--dry-run", action="store_true", help="list the skills that would get prompts, call nothing")
     ap.add_argument("--selftest", action="store_true",
                     help="only generate for the committed fixture skill and check the output; exit 0 on pass, 1 on fail")
     ap.add_argument("--no-selftest", action="store_true",
@@ -191,12 +198,21 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if a.selftest:
+        if a.dry_run:
+            with open(FIXTURE, encoding="utf-8") as fh:
+                fx = json.load(fh)
+            _claude.print_plan(1, a.claude_bin, generator_args(
+                PROMPT % {"name": fx["name"], "desc": fx["description"], "n": fx["n"]}, a.model))
+            return 0
+        _claude.require_bin(a.claude_bin)
         ok, _ = selftest(a.model, a.deadline, not a.keep_api_key, a.claude_bin)
         return 0 if ok else 1
     if a.negatives < 0:
         ap.error("--negatives must be >= 0")
     if not a.cases or not a.skills_dir:
         ap.error("cases and --skills-dir are required (unless --selftest)")
+    if not a.dry_run:
+        _claude.require_bin(a.claude_bin)
     st_calls = 0
     if not a.no_selftest and not a.dry_run:
         ok, st_calls = selftest(a.model, a.deadline, not a.keep_api_key, a.claude_bin)
@@ -218,15 +234,16 @@ def main(argv=None):
     body_mode = a.source == "body"
     if a.negatives and not body_mode:
         ap.error("--negatives requires --source body")
-    added, failed = [], 0
+    added, failed, planned = [], 0, []
     for name, desc in info.items():
         if counts.get(name, 0) >= a.min_positives:
             continue
         if name in no_model or any(arm_state(p, name) in ("user-invocable-only", "off") for p in a.arms):
-            print("skip %s: not model-invocable" % name, file=sys.stderr)
+            cli.note("skip %s: not model-invocable" % name)
             continue
         if a.dry_run:
-            print("would generate %d for %s (%d mined)" % (a.per_skill, name, counts.get(name, 0)), file=sys.stderr)
+            cli.note("would generate %d for %s (%d mined)" % (a.per_skill, name, counts.get(name, 0)))
+            planned.append(name)
             continue
         try:
             if body_mode:
@@ -236,7 +253,7 @@ def main(argv=None):
                 prompts, negs = generate(name, desc, a.per_skill, a.model, a.deadline, not a.keep_api_key,
                                          a.claude_bin), []
         except (_claude.ClaudeError, ValueError) as e:
-            print("generation for %s failed: %s" % (name, e), file=sys.stderr)
+            cli.warn("generation for %s failed: %s" % (name, e))
             failed += 1
             continue
         k = 0
@@ -258,13 +275,27 @@ def main(argv=None):
             added.append({"id": "syn-neg-%s-%d" % (name.replace(":", "_"), j), "prompt": p, "label": "negative",
                           "skills": [], "explicit": False, "synthetic": True, "source": "synth-body"})
             j += 1
-        print("%s: +%d (+%d negatives)" % (name, k, j), file=sys.stderr)
+        cli.note("%s: +%d (+%d negatives)" % (name, k, j))
+    if a.dry_run:
+        first = None
+        if planned:
+            n0 = planned[0]
+            if body_mode:
+                tail = (NEG_TEXT % {"n": a.per_skill, "k": a.negatives}) if a.negatives \
+                    else (POS_ONLY_TEXT % {"n": a.per_skill})
+                prompt = BODY_PROMPT % {"name": n0, "body": full[n0]["body"][:BODY_CHAR_LIMIT],
+                                        "n": a.per_skill, "neg": tail}
+            else:
+                prompt = PROMPT % {"name": n0, "desc": info[n0], "n": a.per_skill}
+            first = generator_args(prompt, a.model)
+        _claude.print_plan(len(planned), a.claude_bin, first)
+        return 0
     if added:
         with open(a.cases, "a", encoding="utf-8") as fh:
             for r in added:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-    print("appended %d synthetic positives to %s (%d skills failed; %d selftest calls)" % (
-        len(added), a.cases, failed, st_calls), file=sys.stderr)
+    cli.note("appended %d synthetic positives to %s (%d skills failed; %d selftest calls)" % (
+        len(added), a.cases, failed, st_calls))
     return 1 if failed else 0
 
 

@@ -31,7 +31,8 @@ pairs on a decision metric adds a warning.
 Pre-registration: --rule FILE reads the rule (alpha, sides, cluster, metrics, optional
 exclude_cases and hidden) from JSON and records its sha256; flags that the file fixes are refused.
 --rule-sha256 HEX makes a changed file a hard failure (keep false, exit 2).
-Exit: 0 keep, 1 park, 2 usage error or rule mismatch.
+Exit: 0 keep, 1 park (a finding), 2 usage error or rule mismatch, 3 a results or rule file is missing.
+--json adds "command": "ab verdict" (errors too: keep false, reasons). --quiet is accepted.
 """
 import argparse
 import glob
@@ -42,6 +43,9 @@ import os
 import statistics
 import sys
 from collections import defaultdict
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import cli  # noqa: E402
 
 from report import case_medians, eff_label, is_err, load, mcnemar_exact, paired_noninferiority, savings
 from run import skill_matches
@@ -324,7 +328,7 @@ def main(argv=None):
                     help="scan DIR/**/*.md for --hidden-marker (repeatable)")
     ap.add_argument("--hidden-marker", default=DEFAULT_MARKER, help="text marking a hidden command file")
     ap.add_argument("--seed", type=int, default=0, help="bootstrap seed for the token-savings CI")
-    ap.add_argument("--json", action="store_true", help="emit the JSON verdict")
+    cli.add_common(ap)
     a = ap.parse_args(argv)
     try:
         if len(a.results) > 2:
@@ -374,15 +378,16 @@ def main(argv=None):
             bn, br, an, ar = split_arms(load(a.results[0]), a.arm_field, a.base_arm, a.arm)
             names = (bn, an)
     except (RuleError, OSError, ValueError) as e:
-        out = {"keep": False, "reasons": ["error: %s" % e]}
+        out = {"command": "ab verdict", "keep": False, "reasons": ["error: %s" % e]}
         print(json.dumps(out, indent=2) if a.json else "ERROR: %s" % e)
-        return 2
+        # a missing or unreadable file is the environment; a bad rule, flag or content is usage
+        return cli.EXIT_ENV if isinstance(e, OSError) else cli.EXIT_USAGE
     v = verdict(br, ar, rule, hidden, exclude, names, a.seed)
     if a.rule:
         v["rule_file"], v["rule_sha256"] = os.path.basename(a.rule), sha
-    print(json.dumps(v, indent=2) if a.json else render(v))
+    print(json.dumps(dict({"command": "ab verdict"}, **v), indent=2) if a.json else render(v))
     return 0 if v["keep"] else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))

@@ -114,10 +114,10 @@ class SkillUsageScopeTests(EnvCase):
         self.assertEqual(self.counts(root), {"alpha": 1})
         self.assertEqual(self.counts(self.sessdir(self.there)), {"alpha": 0, "beta": 1})
 
-    def test_missing_project_exits_2(self):
+    def test_missing_project_exits_3(self):
         os.chdir(self.tmp)
         rc, out, err = self.run_main(usage.main, ["--now", NOW])
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         self.assertEqual(out, "")
         self.assertIn("no Claude Code sessions for project", err)
 
@@ -216,10 +216,10 @@ class StartTokensTests(EnvCase):
         r = st.parse(self.write(self.there, "never", ev + [self.att("skill_listing", content="x" * 40), self.req("z", 999)]))
         self.assertEqual((r["start"], r["settled"], r["blocks"]), (100, None, {}))
 
-    def test_missing_project_exits_2(self):
+    def test_missing_project_exits_3(self):
         os.chdir(self.tmp)
         rc, out, err = self.run_main(st.main, [])
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         self.assertEqual(out, "")
         self.assertIn("--all-projects", err)
 

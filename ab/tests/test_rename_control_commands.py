@@ -144,7 +144,7 @@ class ControlCommandTests(unittest.TestCase):
         self.assertEqual(self.make("--cwd", cwd), 0)
         self.assertTrue(os.path.exists(os.path.join(cwd, ".claude", "commands", "keep.md")))
 
-    def test_missing_explicit_commands_dir_exits_2(self):
+    def test_missing_explicit_commands_dir_exits_3(self):
         for extra in (["--control"], []):
             rf = os.path.join(self.tmp, "ren.json")
             put(rf, json.dumps({"deploy-helper": "ship-it"}))
@@ -152,7 +152,7 @@ class ControlCommandTests(unittest.TestCase):
                     "--commands-dir", os.path.join(self.tmp, "nope")]
             argv += extra or ["--rename", rf, "--name", "r"]
             rc, _ = self.err(argv)
-            self.assertEqual(rc, 2)
+            self.assertEqual(rc, 3)
 
     def test_commands_dir_requires_command_mode(self):
         rc, msg = self.err(["--skills-dir", self.skills, "--base", self.base, "--out", self.out,

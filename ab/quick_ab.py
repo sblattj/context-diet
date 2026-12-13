@@ -9,7 +9,7 @@ Example:
   quick_ab.py --prompts prompts.tsv --a before.json --b after.json --reps 3 --model MODEL_ID
 Prints hits per arm and the exact McNemar p over per-prompt majority outcomes.
 Runs that error (deadline exceeded, nonzero exit) are excluded from every count and
-denominator, reported per arm on an `errored runs:` line, and make the exit code 2
+denominator, reported per arm on an `errored runs:` line, and make the exit code 1
 (0 = clean, no errored runs). Progress lines are flushed so a tailed output file is live.
 Reuses run.py (stream parsing, deadline, API-key stripping) and report.py (stats).
 """
@@ -19,6 +19,7 @@ import sys
 import tempfile
 
 import _claude
+import cli  # noqa: E402  (_claude put lib/ on sys.path)
 import run
 from report import mcnemar_exact, wilson
 
@@ -32,7 +33,7 @@ def read_prompts(path):
                 continue
             skill, _, prompt = line.partition("\t")
             if not prompt:
-                raise SystemExit("bad line (need skill<TAB>prompt): %r" % line)
+                raise cli.UsageError("bad line (need skill<TAB>prompt): %r" % line)
             rows.append((skill.strip(), prompt.strip()))
     return rows
 
@@ -45,27 +46,34 @@ def fired(prompt, settings, a):
 
 
 def main(argv=None):
+    return cli.run(_main, argv)
+
+
+def _main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--prompts", required=True)
     ap.add_argument("--a", required=True, help="settings.json for arm A (baseline)")
     ap.add_argument("--b", required=True, help="settings.json for arm B")
     ap.add_argument("--reps", type=int, default=3)
-    ap.add_argument("--model", required=True, type=_claude.model_arg, help="model id for the runs (required)")
+    cli.add_model_args(ap, deadline=180)
+    cli.add_common(ap, json_flag=False)
     ap.add_argument("--max-turns", type=int, default=2)
-    ap.add_argument("--deadline", type=float, default=180,
-                    help="per-run seconds; a run that exceeds it (or exits nonzero) is excluded from the counts, "
-                         "reported as errored, and makes the exit code 2")
     ap.add_argument("--cwd", default=None)
-    ap.add_argument("--keep-api-key", action="store_true")
     ap.add_argument("--claude-bin", default="claude")
     a = ap.parse_args(argv)
     a.a, a.b = os.path.abspath(os.path.expanduser(a.a)), os.path.abspath(os.path.expanduser(a.b))  # runs start in another cwd
     for p in (a.a, a.b):
         if not os.path.isfile(p):
             ap.error("settings file not found: %s" % p)
+    rows = read_prompts(a.prompts)
+    if a.dry_run:
+        first = run.build_args(rows[0][1], a.a, a.model, a.max_turns) if rows else None
+        _claude.print_plan(len(rows) * 2 * a.reps, a.claude_bin, first)
+        return 0
+    _claude.require_bin(a.claude_bin)
     a.cwd = a.cwd or tempfile.mkdtemp(prefix="ctxdiet-quick-")
     maj, total, ok, err = {"A": [], "B": []}, {"A": 0, "B": 0}, {"A": 0, "B": 0}, {"A": 0, "B": 0}
-    for skill, prompt in read_prompts(a.prompts):
+    for skill, prompt in rows:
         for tag, path in (("A", a.a), ("B", a.b)):
             hits = oks = errs = 0
             for _ in range(a.reps):
@@ -74,7 +82,7 @@ def main(argv=None):
                     oks += 1
                 except _claude.ClaudeError as e:
                     errs += 1
-                    print("error: %s" % e, file=sys.stderr, flush=True)
+                    cli.warn("error: %s" % e)
             total[tag] += hits
             ok[tag] += oks
             err[tag] += errs
@@ -94,7 +102,7 @@ def main(argv=None):
         print("prompts left out of McNemar (an arm had no ok runs): %d" % (len(maj["A"]) - len(pairs)), flush=True)
     if err["A"] or err["B"]:
         print("errored runs: A %d, B %d (excluded from the counts above)" % (err["A"], err["B"]), flush=True)
-        return 2
+        return cli.EXIT_FINDINGS
     return 0
 
 

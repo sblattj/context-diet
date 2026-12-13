@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pin the size of everything Claude Code loads into each session; fail when it grows.
 
-Tracked entries (under the Claude config dir, plus --project DIR):
+Tracked entries (under the Claude config dir, plus --with-project-md DIR; old name --project):
   claude-md   global and project CLAUDE.md, with @imports followed recursively.
               Imported text counts toward the importer's total AND is listed as its
               own `import` entry, so moving text into an import cannot hide growth.
@@ -13,7 +13,13 @@ Tracked entries (under the Claude config dir, plus --project DIR):
 --baseline FILE: if FILE is missing it is written (exit 0). Otherwise sizes are compared:
 GREW / NEW entries exit 1; SHRANK / GONE are reported and exit 0. --update rewrites FILE.
 
-Exit status: 0 ok, 1 something grew or is new, 2 usage error.
+--ci: check only (never writes the baseline; a missing baseline is an error, run `cdiet ratchet
+update` first). Prints one GitHub Actions line per entry over the baseline:
+`::error title=size-ratchet::<entry> grew from A to B (limit L)` (on stderr when --json is set, so
+stdout stays one JSON document), then the normal summary. --ci with --update is a usage error.
+
+Exit status: 0 ok, 1 something grew or is new, 2 usage error, 3 missing project dir, or an
+unreadable baseline (or a missing one under --ci).
 """
 import argparse
 import importlib.util
@@ -25,6 +31,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import ccpaths  # noqa: E402
+import cli  # noqa: E402
 import skill_meta  # noqa: E402
 
 
@@ -160,14 +167,21 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--baseline", metavar="FILE.json", required=True,
                     help="pinned sizes; written if missing")
-    ap.add_argument("--project", metavar="DIR", help="also track DIR/CLAUDE.md and DIR/.claude/CLAUDE.md")
+    ap.add_argument("--with-project-md", dest="with_project_md", metavar="DIR",
+                    help="also track DIR/CLAUDE.md and DIR/.claude/CLAUDE.md")
+    cli.deprecated(ap, "--project", "--with-project-md", "with_project_md", metavar="DIR")
     ap.add_argument("--update", action="store_true", help="rewrite the baseline with current sizes")
-    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--ci", action="store_true",
+                    help="check only, never write the baseline; print GitHub Actions ::error lines")
+    cli.add_common(ap)
     a = ap.parse_args(argv)
-    project = os.path.expanduser(a.project) if a.project else None
+    if a.ci and a.update:
+        print("--ci checks only; it cannot be combined with --update", file=sys.stderr)
+        return cli.EXIT_USAGE
+    project = os.path.expanduser(a.with_project_md) if a.with_project_md else None
     if project and not os.path.isdir(project):
         print("no such project dir: %s" % project, file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
     new = collect(project)
 
     def write():
@@ -175,20 +189,40 @@ def main(argv=None):
             json.dump(new, f, indent=2, sort_keys=True)
             f.write("\n")
 
+    if a.ci and not os.path.exists(a.baseline):
+        print("no baseline at %s: run `cdiet ratchet update` first" % a.baseline, file=sys.stderr)
+        return cli.EXIT_ENV
     if not os.path.exists(a.baseline) or a.update:
         write()
         msg = "pinned %d entries in %s" % (len(new), a.baseline)
-        print(json.dumps({"pinned": len(new), "baseline": a.baseline}) if a.json else msg)
+        if a.json:
+            print(json.dumps({"command": "ratchet update", "pinned": len(new),
+                              "baseline": a.baseline}))
+        else:
+            print(msg)
         return 0
     try:
         with open(a.baseline, encoding="utf-8") as f:
             old = json.load(f)
     except (OSError, ValueError) as e:
         print("cannot read baseline %s: %s" % (a.baseline, e), file=sys.stderr)
-        return 2
+        return cli.EXIT_ENV
+    if not isinstance(old, dict):
+        print("cannot read baseline %s: not a JSON object" % a.baseline, file=sys.stderr)
+        return cli.EXIT_ENV
     lines, failed = compare(old, new)
+    if a.ci:
+        stream = sys.stderr if a.json else sys.stdout
+        for k in sorted(new):
+            if k not in old:
+                print("::error title=size-ratchet::%s is new at %d (limit 0)" % (k, new[k]),
+                      file=stream)
+            elif new[k] > old[k]:
+                print("::error title=size-ratchet::%s grew from %d to %d (limit %d)"
+                      % (k, old[k], new[k], old[k]), file=stream)
     if a.json:
-        print(json.dumps({"ok": not failed, "changes": lines, "entries": len(new)}, indent=2))
+        print(json.dumps({"command": "ratchet check", "ok": not failed, "changes": lines,
+                          "entries": len(new)}, indent=2))
     else:
         for ln in lines:
             print(ln)
@@ -197,4 +231,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(cli.run(main))
