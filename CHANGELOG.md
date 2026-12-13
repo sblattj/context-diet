@@ -2,7 +2,7 @@
 
 Release notes for every version are also on the [GitHub releases page](https://github.com/sblattj/context-diet/releases).
 
-## Unreleased
+## 0.6.0
 
 ### cdiet, one command for every script
 - New `cdiet GROUP COMMAND [ARGS...]` dispatcher (`./cdiet` from a checkout, or `cdiet` on PATH after install). Groups: `measure` (claude, codex, kiro, opencode, tools, ablate, all), `audit` (skills, usage, mcp), `lint` (skills, memory, handoffs), `ratchet` (check, update, `--ci`), `ab` (mine, arms, rename-arms, filter, synth, run, quick, suite, report, verdict, client), `artifact` (status, fix, publish). `cdiet --help`, `cdiet GROUP --help`, `cdiet --version`.
