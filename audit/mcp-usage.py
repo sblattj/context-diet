@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "lib"))
 import ccpaths  # noqa: E402
 import cli  # noqa: E402
+import log_scan  # noqa: E402
 
 
 def _load_skill_usage():
@@ -54,6 +55,7 @@ def _load_skill_usage():
 
 su = _load_skill_usage()
 HEADER = ["server", "calls", "last_used", "configured", "suggestion"]
+POOL_BYTES = su.POOL_BYTES
 
 
 def normalize(name):
@@ -66,18 +68,15 @@ def _candidates(name):
     return {normalize(name), re.sub(r"[^A-Za-z0-9_-]", "_", name)}
 
 
-def scan_transcript(path, stats, seen, include_headless=False):
-    """Accumulate stats[server] = {calls: [timestamps...]} from one transcript.
-
-    seen is a shared set of tool_use ids so split/repeated lines count once."""
+def scan_calls(path, include_headless=False):
+    """The MCP calls of one transcript, in order: [(tool_use id, server, timestamp)], each id once."""
+    calls, seen = [], set()
     try:
-        f = open(path, encoding="utf-8", errors="replace")
+        f = open(path, "rb")
     except OSError:
-        return
+        return calls
     with f:
-        for line in f:
-            if '"mcp__' not in line:
-                continue
+        for line in log_scan.matching_lines(f, (b'"mcp__',)):
             try:
                 ev = json.loads(line)
             except ValueError:
@@ -104,7 +103,19 @@ def scan_transcript(path, stats, seen, include_headless=False):
                 if key in seen:
                     continue
                 seen.add(key)
-                stats.setdefault(server, []).append(ev.get("timestamp") or "")
+                calls.append((key, server, ev.get("timestamp") or ""))
+    return calls
+
+
+def merge_calls(stats, seen, calls):
+    """Accumulate stats[server] = [timestamps...] from one transcript's calls.
+
+    seen is the set of tool_use ids of the files before it: a call that a resumed session
+    copied into a second file counts once, with the first file's timestamp."""
+    for key, server, ts in calls:
+        if key not in seen:
+            seen.add(key)
+            stats.setdefault(server, []).append(ts)
 
 
 def default_config_path():
@@ -207,8 +218,9 @@ def main(argv=None):
     now = a.now or dt.datetime.now(dt.timezone.utc)
 
     stats, seen = {}, set()
-    for p in su.find_transcripts(root):
-        scan_transcript(p, stats, seen, a.all_entrypoints)
+    for calls in log_scan.scan_files(scan_calls, __file__, su.find_transcripts(root),
+                                     (a.all_entrypoints,), POOL_BYTES):
+        merge_calls(stats, seen, calls)
     configured = configured_servers(a.config or default_config_path(),
                                     a.project or os.getcwd(), a.all_projects)
     rows, unmatched = build_rows(stats, configured, now, a.since)

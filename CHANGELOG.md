@@ -2,6 +2,13 @@
 
 Release notes for every version are also on the [GitHub releases page](https://github.com/sblattj/context-diet/releases).
 
+## 0.6.1
+
+### Faster log readers, same answers
+- `audit usage`, `audit skills` (without a CSV), `audit mcp` and `ab mine` read a large set of session logs with several worker processes, at most 8 and never more than the CPUs available. Results are merged in file order, so output is the same as before.
+- Small log sets (under 256 MB for the audits, 128 MB for `ab mine`) are still read in one process, because starting workers would cost more than it saves. Whatever a worker cannot finish is read by the command itself, so errors look the same as before.
+- The audits look for the few lines they need in the raw bytes and decode only those.
+
 ## 0.6.0
 
 ### cdiet, one command for every script

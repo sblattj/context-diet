@@ -43,11 +43,13 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import ccpaths  # noqa: E402
 import cli  # noqa: E402
+import log_scan  # noqa: E402
 import skill_meta  # noqa: E402
 import usage_csv  # noqa: E402
 
 CMD_RE = re.compile(r"<command-name>\s*/?([^<\s]+)\s*</command-name>")
 HEADER = usage_csv.HEADER
+POOL_BYTES = 256 * 1024 * 1024  # smaller log sets are read in one process
 
 
 def default_projects_dir():
@@ -73,13 +75,11 @@ def scan_transcript(path, stats, include_headless=False):
     Headless runs (entrypoint other than "cli", e.g. `claude -p` A/B or eval runs) are
     skipped by default: they would count test traffic as real usage."""
     try:
-        f = open(path, encoding="utf-8", errors="replace")
+        f = open(path, "rb")
     except OSError:
         return
     with f:
-        for line in f:
-            if "Skill" not in line and "command-name" not in line:
-                continue
+        for line in log_scan.matching_lines(f, (b"Skill", b"command-name")):
             try:
                 ev = json.loads(line)
             except ValueError:
@@ -107,6 +107,22 @@ def scan_transcript(path, stats, include_headless=False):
                 s[kind] += 1
                 if ts > s["last"]:
                     s["last"] = ts
+
+
+def scan_one(path, include_headless=False):
+    """The counts of one transcript: {skill: {"model", "typed", "last"}}."""
+    stats = {}
+    scan_transcript(path, stats, include_headless)
+    return stats
+
+
+def merge_stats(stats, part):
+    for name, p in part.items():
+        s = stats.setdefault(name, {"model": 0, "typed": 0, "last": ""})
+        s["model"] += p["model"]
+        s["typed"] += p["typed"]
+        if p["last"] > s["last"]:
+            s["last"] = p["last"]
 
 
 def find_transcripts(root):
@@ -162,8 +178,8 @@ def build_rows(stats, skills, now, window_days=30, cap=600):
 def collect(root, skills_dirs, now, since=30, cap=600, all_entrypoints=False):
     """Rows (HEADER order) from every transcript under root, joined with the skills on disk."""
     stats = {}
-    for p in find_transcripts(root):
-        scan_transcript(p, stats, all_entrypoints)
+    for part in log_scan.scan_files(scan_one, __file__, find_transcripts(root), (all_entrypoints,), POOL_BYTES):
+        merge_stats(stats, part)
     return build_rows(stats, load_skills(skills_dirs), now, since, cap)
 
 

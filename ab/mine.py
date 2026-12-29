@@ -30,6 +30,9 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import ccpaths  # noqa: E402
 import cli  # noqa: E402
+import log_scan  # noqa: E402
+
+POOL_BYTES = 128 * 1024 * 1024  # smaller log sets are read in one process
 
 
 def iter_files(paths):
@@ -120,6 +123,10 @@ def mine_file(path, min_ts=None, include_headless=False):
         yield prompt, ts, list(dict.fromkeys(skills))
 
 
+def mine_list(path, min_ts=None, include_headless=False):
+    return list(mine_file(path, min_ts, include_headless))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("paths", nargs="*",
@@ -152,8 +159,9 @@ def main(argv=None):
 
     min_ts = time.time() - a.since * 86400 if a.since > 0 else None
     pos, neg, seen = [], [], set()
-    for f in iter_files(paths):
-        for prompt, _ts, skills in mine_file(f, min_ts, a.all_entrypoints):
+    for turns in log_scan.scan_files(mine_list, __file__, iter_files(paths),
+                                     (min_ts, a.all_entrypoints), POOL_BYTES):
+        for prompt, _ts, skills in turns:
             key = prompt[:a.max_prompt_chars]
             if key in seen:
                 continue

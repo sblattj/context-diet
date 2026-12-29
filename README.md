@@ -112,6 +112,8 @@ cdiet lint handoffs                                # hidden commands/skills that
 
 Scope and config: commands read `$CLAUDE_CONFIG_DIR` if set, else `~/.claude` (override with `--config-dir DIR`). Session readers (`measure claude`, `audit usage`, `audit mcp`, `audit skills`, `ab mine`) default to the current directory's project; use `--project PATH` for another one or `--all-projects` for all. If the project has no sessions they exit 3 rather than reading everything. `--since DAYS` is the recency window (`measure claude --last N` caps the count). `--all-entrypoints` also counts `claude -p` and SDK runs, which are skipped by default. Anything that calls a model is a MODEL command (see above) and requires `--model` with an explicit model id.
 
+Large log sets (256 MB and up for the audits, 128 MB and up for `ab mine`) are read by up to 8 worker processes, never more than the CPUs available. The output is the same either way.
+
 ### Change your setup safely
 
 ```sh
